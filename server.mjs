@@ -1,22 +1,27 @@
 // QwenWork Gateway — 千问办公 → OpenAI 兼容网关
 // 基于 tianyn1990/qwenwork-magpie (MIT) 的 lib/ 实现，去掉 Magpie 宿主依赖，改为独立服务 + 管理后台。
 import http from 'node:http'
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync } from 'node:fs'
-import { randomUUID, randomBytes, createHash, scryptSync, timingSafeEqual } from 'node:crypto'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync, openSync, closeSync } from 'node:fs'
+import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import path from 'node:path'
+import os from 'node:os'
+import { spawn } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
-import { GATEWAY, MODELS, FALLBACK_VERSION, FALLBACK_RELEASE } from './lib/constants.mjs'
+import { GATEWAY, MODELS, FALLBACK_VERSION, FALLBACK_RELEASE, registerCatalogModel } from './lib/constants.mjs'
+import { fetchCatalog } from './lib/catalog-sync.mjs'
 import { startLogin, pollLogin, finishLogin, getAccount, renewAuth, quotaForMagpie } from './lib/account.mjs'
 import { chatResponse } from './lib/chat.mjs'
 import { prepareQwenworkInfer } from './lib/wasm.mjs'
 import { deriveMachineId, deviceProfile, newSalt } from './lib/fingerprint.mjs'
-import { claimDaily, fetchBalance, fetchWallets, today } from './lib/earn.mjs'
+import { fetchBalance, fetchWallets, today } from './lib/earn.mjs'
 import { ProviderError, errorResponse, redact } from './lib/errors.mjs'
-import { PanelAuth } from './lib/panelauth.mjs'
 import {
   createModelCooldowns, pickAccount as pickAccountFor, finalError,
 } from './lib/cooldown.mjs'
+import { costOf, priceOf, sessionCost, windowCost, DEFAULT_FX, FX_URL, FX_TTL_MS } from './lib/pricing.mjs'
+import { judgeCache, rememberFingerprint, prefixFingerprint, roughTokens } from './lib/cache-guard.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const DATA = path.join(ROOT, 'data')
@@ -25,35 +30,26 @@ const LOG_FILE = path.join(DATA, 'logs.jsonl')
 const WASM_FILE = process.env.QWENWORK_WASM_PATH || path.join(ROOT, 'qoder_auth_wasm_bg.wasm')
 const PORT = Number(process.env.PORT || 4021)
 
-// 对外模型名 → 千问办公档位。档位键取自官方客户端 2.1.0 的
-// resources/dynamic-text/qwenwork.json（model.* 键）+ app.asar 的 tier 枚举。
-// ⚠️ 上游档位名以「客户端里真正可选的 key」为准（2026-11 实测）：
-//   lite / flash / pro / flagship / economy / advanced 可用；
-//   `standard`、`premium`、`qwork-lite`、`qmodel_latest`、`dmodel_latest`、`gmodel_latest` 被套餐挡（403 Model is not available for this user）。
-//   DeepSeek 的真实键是 `deepseek-flash` / `deepseek-v4-pro`，GLM 是 `glm-5.3`。
+// 对外模型名 = 上游键（1:1）。以客户端「模型设置」实测 13 个为准（2026-12-10）：
+// qwen4-max / qwen3.8-max-preview / qwen3.8-flash / minimax-m4 / step-5 / glm-5.4 /
+// ling-3.1-flash / deepseek-flash / deepseek-v4-pro / glm-5.3 / glm-5.3-flash /
+// kimi-k3.1-pro / minimax-m3.1-flash。旧别名（qwen3.8max/qwenwork-*/flash/pro/
+// deepseek-v4.1-flash/step-5-preview 等）已删，误调回 400 并列出可用名。
+// 目录同步只会追加官方新增键，不会复活旧别名。
 const PUBLIC_MODELS = {
-  'qwen3.8max': 'qwork-advanced',        // 兼容旧调用（实测 200）
-  'qwen3.8': 'qwork-advanced',
-  'qwen3.8-max': 'qwen3.8-max-preview',  // qmodel_latest 被套餐挡，用能跑的预览档承接
+  'qwen4-max': 'qwen4-max',
   'qwen3.8-max-preview': 'qwen3.8-max-preview',
-  'qwen3.6-plus': 'q35model_preview',    // 套餐不含时上游回 403
-  'deepseek-v4.1-flash': 'deepseek-flash', // ★ 中转站侧通用名（fast-router/WB 一致），含 .1
-  'deepseek-v4-flash': 'deepseek-flash', // ★ DeepSeek V4 Flash（客户端可选）
-  'deepseek-flash': 'deepseek-flash',    // 别名
+  'qwen3.8-flash': 'qwen3.8-flash',
+  'minimax-m4': 'minimax-m4',
+  'step-5': 'step-5',
+  'glm-5.4': 'glm-5.4',
+  'ling-3.1-flash': 'ling-3.1-flash',
+  'deepseek-flash': 'deepseek-flash',
   'deepseek-v4-pro': 'deepseek-v4-pro',
   'glm-5.3': 'glm-5.3',
-  // 2026-11-18 客户端选择器新增第三方档位（客户端 2.1.0 的「指定模型」列表）
   'glm-5.3-flash': 'glm-5.3-flash',
   'kimi-k3.1-pro': 'kimi-k3.1-pro',
   'minimax-m3.1-flash': 'minimax-m3.1-flash',
-  'step-5-preview': 'step-5-preview',
-  'qwen4-max': 'qwen4-max',              // 上游没有 qwen4-max-preview 这个键，落到 qwen4-max
-  'qwen4-max-preview': 'qwen4-max',
-  'qwenwork-lite': 'lite',               // 经济
-  'qwenwork-standard': 'flash',          // 标准 = flash（`standard` 这个键被挡）
-  'qwenwork-advanced': 'pro',            // 高级 = pro
-  'qwenwork-ultimate': 'flagship',        // 旗舰 = flagship
-  'qwenwork-enterprise': 'safety',       // 企业专属（套餐不含时 403）
 }
 // 大小写不敏感解析：上游调用常用 Qwen3.8-Max 这种写法
 const PUBLIC_LOWER = new Map(Object.keys(PUBLIC_MODELS).map(k => [k.toLowerCase(), k]))
@@ -68,11 +64,11 @@ mkdirSync(DATA, { recursive: true })
 
 // ---------- 存储 ----------
 function loadState() {
-  if (!existsSync(STATE_FILE)) return { accounts: [], keys: [], settings: {} }
+  if (!existsSync(STATE_FILE)) return { accounts: [], keys: [], settings: {}, primaryId: null }
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
-    return { accounts: s.accounts ?? [], keys: s.keys ?? [], settings: s.settings ?? {} }
-  } catch { return { accounts: [], keys: [], settings: {} } }
+    return { accounts: s.accounts ?? [], keys: s.keys ?? [], settings: s.settings ?? {}, primaryId: s.primaryId ?? null }
+  } catch { return { accounts: [], keys: [], settings: {}, primaryId: null } }
 }
 let state = loadState()
 function saveState() {
@@ -84,15 +80,7 @@ function log(entry) {
   try { appendFileSync(LOG_FILE, JSON.stringify({ ts: Date.now(), ...entry }) + '\n') } catch {}
 }
 
-// ---------- 管理令牌 ----------
-const ADMIN_FILE = path.join(DATA, 'admin_token.txt')
-let ADMIN_TOKEN = process.env.ADMIN_TOKEN || (existsSync(ADMIN_FILE) ? readFileSync(ADMIN_FILE, 'utf8').trim() : '')
-const panelAuth = new PanelAuth(DATA, { defaultPassword: process.env.PANEL_PASSWORD || '147369qAz' })
-setInterval(() => panelAuth.sweep(), 3600 * 1000).unref()
-if (!ADMIN_TOKEN) {
-  ADMIN_TOKEN = randomBytes(18).toString('base64url')
-  writeFileSync(ADMIN_FILE, ADMIN_TOKEN, { mode: 0o600 })
-}
+// 本机管理页不设密码：服务只绑 127.0.0.1，能连上本机的人本来就能看 token 文件。
 
 // ---------- 签名组件 ----------
 function runtimeInfo() {
@@ -137,7 +125,7 @@ const publicAccount = a => ({
   organizationId: a.organizationId, status: a.status, quota: a.quota ?? null,
   createdAt: a.createdAt, lastRefresh: a.lastRefresh, accessExpires: a.accessExpires,
   refreshExpires: a.refreshExpires, hasRefresh: !!a.refresh,
-  claim: a.claim ?? null, balance: a.balance ?? null, wallets: a.wallets ?? null,
+  balance: a.balance ?? null, wallets: a.wallets ?? null,
   fingerprint: {
     machineId: a.machineId ? `${a.machineId.slice(0, 8)}…${a.machineId.slice(-4)}` : '',
     platform: a.device?.platform ?? '', arch: a.device?.arch ?? '',
@@ -167,26 +155,16 @@ function rotateFingerprint(acc) {
   return acc
 }
 
-// ---------- 每日免费积分（千问办公的「签到」） ----------
-async function claimAccount(acc, { force = false } = {}) {
-  const day = today()
-  if (!force && acc.claim?.date === day && acc.claim?.ok) return acc.claim
-  // 已知这个环境没有领取接口：别每小时白打一次上游，只在手动点（force）时再试
-  if (!force && acc.claim?.unsupported) return acc.claim
+// ---------- 领取已下线 ----------
+// prod 主栈没有每日领取接口（claimDaily 实测 404，两个号都是 unsupported），
+// 领取按钮/定时/后端接口全部删除，只保留余额查询（fetchBalance/fetchWallets）。
 
-  const r = await claimDaily(acc)
-  acc.claim = {
-    date: day, ok: r.ok, credits: r.credits ?? null,
-    message: r.message, unsupported: r.unsupported === true || (force ? false : acc.claim?.unsupported === true && r.unsupported === true),
-    at: Date.now(),
-  }
-  if (r.unsupported) acc.claim.unsupported = true
-  if (r.ok) {
-    const bal = await fetchBalance(acc).catch(() => null)
-    if (bal) acc.balance = bal
-  }
-  log({ type: 'claim', account: acc.email || acc.uid, ok: r.ok, credits: r.credits ?? null, message: r.message })
-  return acc.claim
+// 账号可派单状态：额度真实耗尽 / 低于上游预扣线，都算不可用（选号直接跳过）
+function accountStatus(q) {
+  if (q?.exceeded) return 'quota_exhausted'
+  const rem = q?.remaining
+  if (typeof rem === 'number' && rem < QUOTA_RESERVE) return 'quota_low'
+  return 'ok'
 }
 
 // ---------- 账号刷新 ----------
@@ -200,22 +178,93 @@ async function refreshAccount(acc, { force = false } = {}) {
   }
   const ctx = await getAccount(acc, rt)
   const q = ctx.quota ?? {}
-  acc.quota = {
-    remaining: typeof q.remaining === 'number' ? q.remaining : null,
-    total: typeof q.total === 'number' ? q.total : null,
-    used: typeof q.used === 'number' ? q.used : null,
-    exceeded: q.exceeded === true || (typeof q.remaining === 'number' && q.remaining <= 0),
-  }
-  acc.plan = ctx.plan?.name ?? acc.plan ?? ''
-  acc.status = acc.quota.exceeded ? 'quota_exhausted' : 'ok'
-  // 余额与钱包：prod adapter 可用（/user/balance、/user/wallets），失败不影响刷新结果
+  // 上游余额有「预扣冻结」：请求进行中会把一笔（实测 ~5）划进 freeze_credit，
+  // balance 与 account-context 的 remaining 同步降低，结算后再退回。
+  // 因此真实的可用额度 = balance + freeze_credit；只读 remaining 会在请求中
+  // 采到偏低的数，下一次刷新又涨回去（看起来「越用越多」）。
   const bal = await fetchBalance(acc).catch(() => null)
   if (bal) acc.balance = bal
+  const frozen = typeof bal?.freeze === 'number' ? bal.freeze : 0
+  const available = typeof bal?.balance === 'number' ? +(bal.balance + frozen).toFixed(4)
+    : (typeof q.remaining === 'number' ? q.remaining : null)
+  acc.quota = {
+    remaining: available,
+    total: typeof q.total === 'number' ? q.total : null,
+    used: typeof q.used === 'number' ? q.used : null,
+    frozen: frozen > 0 ? +frozen.toFixed(4) : 0,
+    exceeded: q.exceeded === true || (typeof available === 'number' && available <= 0),
+  }
+  // 上游只给 remaining，不给 used/total（个人版一贯如此）：本地按
+  // “今日首次剩余 - 当前剩余”推算今日已用，只做展示用，不影响额度判断；
+  // 领取/到账导致剩余上涨时基线跟涨跨天自动重设。
+  try {
+    const day = today()
+    if (!acc.usageDaily || acc.usageDaily.date !== day) acc.usageDaily = { date: day, baseline: null, used: 0 }
+    const rem = acc.quota.remaining
+    if (typeof rem === 'number') {
+      if (typeof acc.usageDaily.baseline !== 'number') acc.usageDaily.baseline = rem
+      else if (rem > acc.usageDaily.baseline) acc.usageDaily.baseline = rem
+      acc.usageDaily.used = Math.max(0, +(acc.usageDaily.baseline - rem).toFixed(4))
+      acc.quota.total = acc.usageDaily.baseline
+      acc.quota.used = acc.usageDaily.used
+    }
+  } catch {}
+  acc.plan = ctx.plan?.name ?? acc.plan ?? ''
+  acc.status = accountStatus(acc.quota)
+  // 钱包明细：/user/wallets，失败不影响刷新结果
   const ws = await fetchWallets(acc).catch(() => null)
   if (ws) acc.wallets = ws
   acc.lastRefresh = now
   saveState()
   return acc
+}
+
+// 面板自动刷新余额的节流：默认 20 秒内最多打一次上游，多开标签也只打一次。
+const QUOTA_TOUCH_MS = Math.max(10000, Number(process.env.QW_PANEL_QUOTA_MS || 60000))
+let quotaTouch = { at: 0, inflight: null }
+
+async function touchQuota() {
+  const now = Date.now()
+  if (quotaTouch.inflight) return quotaTouch.inflight
+  if (now - quotaTouch.at < QUOTA_TOUCH_MS) return null
+  quotaTouch.at = now
+  quotaTouch.inflight = (async () => {
+    const out = []
+    for (const acc of state.accounts) {
+      try { if (await refreshQuota(acc)) out.push(acc.name || acc.id) } catch {}
+    }
+    if (out.length) saveState()
+    return out
+  })().finally(() => { quotaTouch.inflight = null })
+  return quotaTouch.inflight
+}
+
+// 只刷余额（一个上游请求）：面板每 20 秒用它让账号卡自动动起来。
+// 不做 account-context / wallets，不换令牌，代价最小。
+async function refreshQuota(acc) {
+  const bal = await fetchBalance(acc).catch(() => null)
+  if (!bal) return false
+  acc.balance = bal
+  const frozen = typeof bal.freeze === 'number' ? bal.freeze : 0
+  const available = typeof bal.balance === 'number' ? +(bal.balance + frozen).toFixed(4) : null
+  if (available === null) return false
+  const q = { ...(acc.quota ?? {}) }
+  q.remaining = available
+  q.frozen = frozen > 0 ? +frozen.toFixed(4) : 0
+  q.exceeded = available <= 0
+  try {
+    const day = today()
+    if (!acc.usageDaily || acc.usageDaily.date !== day) acc.usageDaily = { date: day, baseline: null, used: 0 }
+    if (typeof acc.usageDaily.baseline !== 'number') acc.usageDaily.baseline = available
+    else if (available > acc.usageDaily.baseline) acc.usageDaily.baseline = available
+    acc.usageDaily.used = Math.max(0, +(acc.usageDaily.baseline - available).toFixed(4))
+    q.total = acc.usageDaily.baseline
+    q.used = acc.usageDaily.used
+  } catch {}
+  acc.quota = q
+  acc.status = accountStatus(q)
+  acc.lastRefresh = Date.now()
+  return true
 }
 
 // ---------- 授权流程（内存态） ----------
@@ -241,13 +290,30 @@ const STREAM_IDLE = Number(process.env.QW_STREAM_IDLE_MS || 60000)        // 流
 // 429 的冷却时长：只冷却「该账号 × 该上游模型」，不把整个账号标成额度耗尽。
 // 上游对单档位的限流与「账号积分用尽」是两件事，后者由 refreshAccount 的 quota 判定。
 const MODEL_COOLDOWN_MS = Number(process.env.QW_MODEL_COOLDOWN_MS || 60000)
+// 上游预扣线：一次请求进行中会冻结约 5 积分（实测 4.9994）。
+// 剩余低于这个数时上游对所有模型统一回 402「Error in upstream response」，
+// 表面上「还有余额」其实一个请求都发不出去，所以选号阶段就要跳过。
+// 阈值留 0.05 余量，抵消结算后的零星到账。
+const QUOTA_RESERVE = Number(process.env.QW_QUOTA_RESERVE || 5.05)
 const modelCooldowns = createModelCooldowns({ defaultMs: MODEL_COOLDOWN_MS })
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+// 有效主力：手动指定的优先（面板点击账号名切换），不可用时回落到列表顺序第一个可用
+function usableAccount(a) {
+  return a && a.access && !a.claimOnly && a.status !== 'quota_exhausted' && a.status !== 'quota_low'
+}
+
+function effectivePrimary() {
+  const manual = state.primaryId ? state.accounts.find(a => a.id === state.primaryId) : null
+  if (usableAccount(manual)) return manual
+  return state.accounts.find(usableAccount) || null
+}
+
 function pickAccount(exclude = new Set(), model = '') {
-  // claimOnly：daily 环境授权的号只能拿来领取，不能进聊天轮转（它的 token 在 prod 上无效）
-  // 冷却中的号按「账号 × 模型」粒度跳过，别的档位照常可用（见 lib/cooldown.mjs 头注）
-  return pickAccountFor(state.accounts, { exclude, model, cooldowns: modelCooldowns })
+  // 手动主力排到最前，冷却/重试排除仍由 pickAccountFor 处理
+  const manual = state.primaryId ? state.accounts.find(a => a.id === state.primaryId) : null
+  const ordered = manual ? [manual, ...state.accounts.filter(a => a.id !== manual.id)] : state.accounts
+  return pickAccountFor(ordered, { exclude, model, cooldowns: modelCooldowns })
 }
 
 // 首字节超时：真正中断底层 fetch，而不是只在表面 reject
@@ -274,13 +340,15 @@ async function readWithTimeout(reader) {
 }
 
 // 单次尝试：拿到响应就转发；开始写字节后置标，供上层判断能否重试
+// 余额不再逐条刷新（上游计费口径不可信）：只按 BALANCE_REFRESH_MS 定时修正，
+// 请求前仅在余额超过该间隔未更新时才补刷一次，用于选号判断额度是否耗尽。
 async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started) {
-  if (!acc.quota || Date.now() - (acc.lastRefresh ?? 0) > 10 * 60 * 1000) {
+  if (!acc.quota || Date.now() - (acc.lastRefresh ?? 0) > BALANCE_REFRESH_MS) {
     await refreshAccount(acc).catch(() => {})
   }
   const upstream = await upstreamWithTimeout(body, acc, rt)
   const headers = Object.fromEntries(upstream.headers.entries())
-  headers['X-Gateway-Account'] = acc.email || acc.uid
+  headers['X-Gateway-Account'] = acc.name || acc.email || acc.uid
   headers['X-Gateway-Attempts'] = String(res._qwAttempts || 1)
   delete headers['content-length']
   const rename = (buf) => Buffer.from(
@@ -300,7 +368,12 @@ async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, st
       }
     } finally { res.end() }
   } else res.end()
+  // 不再逐条记账：上游只给 remaining，差值既含并发噪声也含赠送到账，算不准。
   log({ type: 'chat', key: key.name, account: acc.email || acc.uid, model: publicModel, stream: !!body.stream, ms: Date.now() - started, status: upstream.status, attempts: res._qwAttempts || 1 })
+}
+
+function readSessionId(req) {
+  return req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || ''
 }
 
 async function handleChat(req, res, key) {
@@ -313,6 +386,45 @@ async function handleChat(req, res, key) {
   body = { ...body, model: upstreamModel }
   const rt = runtimeInfo()
   if (!rt.ok) return json(res, 503, { error: { message: rt.error, type: 'provider_unavailable' } })
+
+  // ---- 大会话缓存失效拦截 ----
+  const sessionId = readSessionId(req)
+  if (sessionId) refreshCompactionMark(sessionId)
+  if (CACHE_GUARD_MODE !== 'off' && CACHE_GUARD_MIN_TOKENS > 0) {
+    const verdict = judgeCache({
+      body: { messages: body?.messages },
+      sessions: cacheSessions,
+      sessionId,
+      model: upstreamModel,
+      minTokens: CACHE_GUARD_MIN_TOKENS,
+      windowMs: CACHE_GUARD_WINDOW_MS,
+      now: Date.now(),
+      pricePerKToken: priceCnyPerK(publicModel),
+    })
+    if (verdict.block) {
+      cacheGuardHits++
+      const est = verdict.estCny != null ? `约 ${verdict.estCny.toFixed(3)} 元` : '全价'
+      const msg = `检测到大会话缓存已失效（${Math.round(verdict.tokens / 1000)}K token 前缀变了），` +
+        `这一轮会按全价计费（${est}），已按设置中止。` +
+        `若这是压缩后或换了话题的正常情况，把 QW_CACHE_GUARD 设为 warn 后重启网关再试。`
+      cacheGuardLast = {
+        at: new Date().toISOString(), atMs: Date.now(), session: sessionId, model: publicModel,
+        tokens: verdict.tokens, estCny: verdict.estCny, message: msg,
+      }
+      log({ type: 'cache_guard_block', key: key.name, model: publicModel, session: sessionId.slice(-8),
+        tokens: verdict.tokens, est: verdict.estCny, mode: CACHE_GUARD_MODE })
+      if (CACHE_GUARD_MODE === 'block') {
+        // 关键：拦截时也要更新指纹并清掉压缩标记。
+        // 否则同一份前缀会一直被拦（每次都比对到"上一轮保存的旧指纹"），
+        // 用户重试多少次都过不去，等于把会话彻底堵死。
+        rememberFingerprint(cacheSessions, sessionId, verdict.fp, upstreamModel, verdict.tokens, Date.now())
+        return json(res, 409, { error: { message: msg, type: 'cache_stale', code: 'cache_stale',
+          tokens: verdict.tokens, est_cny: verdict.estCny } })
+      }
+      // warn 模式：照常发，只是记下提示
+    }
+    if (verdict.fp) rememberFingerprint(cacheSessions, sessionId, verdict.fp, upstreamModel, verdict.tokens, Date.now())
+  }
 
   const started = Date.now()
   const tried = new Set()
@@ -336,15 +448,17 @@ async function handleChat(req, res, key) {
       lastErr = e
       // 已经向客户端吐过内容，再重试会重复输出，直接收尾
       if (res._qwStarted || res.headersSent) { res.end(); return }
-      const retryable = e.status >= 500 || e.status === 429 || e.status === 401
+      const retryable = e.status >= 500 || e.status === 429 || e.status === 401 || e.status === 402
       if (!retryable || attempt >= MAX_RETRIES) break
       log({ type: 'retry', key: key.name, account: acc.email || acc.uid, model: publicModel, attempt: attempt + 1, error: e.message })
       // 401：先续期再试
       if (e.status === 401) { await refreshAccount(acc, { force: true }).catch(() => {}) }
-      // 429：只冷却「这个账号 × 这个上游模型」，不再把整号标成 quota_exhausted。
+      // 429/402：只冷却「这个账号 × 这个上游模型」，不再把整号标成 quota_exhausted。
+      // 402（如主号 step-5 额度见底）同样只冷却是号内其它模型不受影响，
+      // 且靠重试链自动切到下一个可用账号；冷却到期后自动回探恢复。
       // 旧行为（acc.status='quota_exhausted'）会让 pickAccount 永久排除该号，
       // 单档位限流即演变成整站 503，且状态要等下次余额刷新才复位。
-      if (e.status === 429) {
+      if (e.status === 429 || e.status === 402) {
         modelCooldowns.note(acc.id, upstreamModel)
         log({ type: 'model_cooldown', key: key.name, account: acc.email || acc.uid, model: publicModel, upstream: upstreamModel, ms: MODEL_COOLDOWN_MS, error: e.message })
       }
@@ -361,64 +475,488 @@ async function handleChat(req, res, key) {
   } else res.end()
 }
 
+// ---------- 模型代理层（muse-proxy，127.0.0.1:8788）----------
+// 只做只读聚合 + 两个运维动作，代理本身仍是独立进程（重写运行时代价大）。
+const MUSE_BASE = process.env.MUSE_PROXY_BASE || 'http://127.0.0.1:8788'
+
+// 会话标题：面板需要「这条请求属于哪个会话」，而 OpenCode 的 x-opencode-session-id
+// 是一串 ses_xxx。标题只在会话库里有，且几乎不变，所以按 id 缓存，命中就不查库。
+const sessionTitles = new Map()
+const SESSION_TITLE_MISS_MS = 60 * 1000
+const sessionMissAt = new Map()
+
+// 会话累计 token（按模型分组），面板组头的总价用它。
+// 缓存 30 秒：库是只读查询，几十毫秒，但没必要每秒都算一遍。
+const sessionTotals = new Map() // id -> { at, byModel }
+const SESSION_TOTALS_MS = 30 * 1000
+
+function lookupSessionTotals(ids) {
+  const want = [...new Set(ids.filter(Boolean))].filter(id => {
+    const c = sessionTotals.get(id)
+    return !c || Date.now() - c.at > SESSION_TOTALS_MS
+  })
+  if (!want.length) return
+  let db = null
+  try {
+    db = new DatabaseSync(OC_DB, { readOnly: true })
+    // 一次查全部要的会话。用 json_extract 在库内聚合，比拉出几万行再算快得多。
+    // assistant 与 compaction 都计费：压缩本身也是一次完整补全，漏掉会少算一大截
+    // （实测某个会话压缩 12 次、占 2.5M 未命中）。
+    const ph = want.map(() => '?').join(',')
+    const rows = db.prepare(`
+      select session_id,
+             json_extract(data,'$.model.id') as model,
+             sum(coalesce(json_extract(data,'$.tokens.input'),0)) as miss,
+             sum(coalesce(json_extract(data,'$.tokens.cache.read'),0)) as hit,
+             sum(coalesce(json_extract(data,'$.tokens.cache.write'),0)) as cw,
+             sum(coalesce(json_extract(data,'$.tokens.output'),0)
+                 + coalesce(json_extract(data,'$.tokens.reasoning'),0)) as out
+      from session_message
+      where type in ('assistant','compaction') and session_id in (${ph})
+      group by session_id, model
+    `).all(...want)
+    const acc = new Map()
+    for (const r of rows) {
+      if (!r.model) continue
+      let m = acc.get(r.session_id)
+      if (!m) { m = {}; acc.set(r.session_id, m) }
+      m[r.model] = { miss: r.miss || 0, hit: r.hit || 0, out: r.out || 0, write: r.cw || 0 }
+    }
+    const now = Date.now()
+    for (const id of want) sessionTotals.set(id, { at: now, byModel: acc.get(id) || {} })
+  } catch {
+    // 库忙/不存在：这一轮先不给总价，面板显示「—」，下一轮再试
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+function lookupSessionTitles(ids) {
+  const want = [...new Set(ids.filter(Boolean))].filter(id => {
+    if (sessionTitles.has(id)) return false
+    const last = sessionMissAt.get(id) || 0
+    return Date.now() - last > SESSION_TITLE_MISS_MS
+  })
+  if (!want.length) return
+  let db = null
+  try {
+    db = new DatabaseSync(OC_DB, { readOnly: true })
+    const stmt = db.prepare('select title, slug, directory from session_v2 where id = ?')
+    for (const id of want) {
+      let row = null
+      try { row = stmt.get(id) } catch {}
+      if (row && row.title) sessionTitles.set(id, row.title)
+      else sessionMissAt.set(id, Date.now())
+    }
+  } catch {
+    // 库被占用/不存在：这轮先不标会话名，下一轮再试
+    for (const id of want) sessionMissAt.set(id, Date.now())
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+// ---------- OpenCode Go 额度（直连 opencode.ai 的订阅窗口）----------
+// 凭据以 OpenCode 的 credential 表为准（auth.json 是旧格式，可能已过期）。
+const OC_DB = process.env.OPENCODE_DB || path.join(os.homedir(), '.local/share/opencode/opencode.db')
+const OC_AUTH = process.env.OPENCODE_AUTH || path.join(os.homedir(), '.local/share/opencode/auth.json')
+// ---------- 大会话缓存失效拦截（prefix-guard）----------
+// 思路见 lib/cache-guard.mjs：拿前缀指纹跟同会话上一轮比，判断这一轮是否注定全冷。
+//
+// 必要性：QW 按积分计费，一次 300K 全冷约 0.06 元，一晚上几十次就是十几块。
+// 上游要流末才回传 usage，等知道没命中钱已经花了，所以只能靠前缀预测提前拦。
+const CACHE_GUARD_MIN_TOKENS = Math.max(0, Number(process.env.QW_CACHE_GUARD_MIN_TOKENS || 120000))
+const CACHE_GUARD_WINDOW_MS = Math.max(0, Number(process.env.QW_CACHE_GUARD_WINDOW_MS || 120 * 60 * 1000))
+// 默认动作：block 拦截 / warn 只记日志与面板提示 / off 关闭
+const CACHE_GUARD_MODE = String(process.env.QW_CACHE_GUARD || 'block').toLowerCase()
+// 会话表：sessionId -> { fp, model, tokens, lastAt, compactAt }
+const cacheSessions = new Map()
+// 最近一次拦截，面板据此弹框（只保留最近一条）
+let cacheGuardLast = null
+let cacheGuardHits = 0
+
+// 压缩检测：OpenCode 的压缩会写一条 type='compaction' 到 session_message。
+// 压缩后前缀本来就该变、必须放行一次，否则会话直接跑不动——用户明确要求的例外。
+const compactionSeen = new Map() // sessionId -> 已看到的最大 time_created
+function refreshCompactionMark(sessionId) {
+  if (!sessionId) return
+  let db = null
+  try {
+    db = new DatabaseSync(OC_DB, { readOnly: true })
+    const row = db.prepare(
+      "select max(time_created) t from session_message where session_id = ? and type = 'compaction'"
+    ).get(sessionId)
+    const t = Number(row?.t) || 0
+    if (!t) return
+    const seen = compactionSeen.get(sessionId) || 0
+    if (t > seen) {
+      compactionSeen.set(sessionId, t)
+      const s = cacheSessions.get(sessionId) || {}
+      // 标记「刚压缩过」，让 judgeCache 放行这一轮；放过一次后由 rememberFingerprint 清掉
+      cacheSessions.set(sessionId, { ...s, compactAt: Date.now() })
+      log({ type: 'cache_guard_compact', session: sessionId.slice(-8), at: new Date(t).toISOString() })
+    }
+  } catch {
+    // 库忙/不存在：这轮不做压缩放行，下一轮再试
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+// 每 K token 的全价（人民币）。
+// 注意：PRICES 里的单价单位是「美元 / 百万 token」，
+// 所以要先除 1000 再乘汇率，否则会算成实际金额的 1000 倍。
+function priceCnyPerK(publicModel) {
+  const p = priceOf(publicModel)
+  return p ? (p.input / 1000) * DEFAULT_FX : null
+}
+const GO_USAGE_URL = process.env.OPENCODE_GO_USAGE_URL || 'https://opencode.ai/zen/go/v1/usage'
+const GO_QUOTA_MS = Math.max(0, Number(process.env.QW_GO_QUOTA_MS || 5 * 60 * 1000))
+let goQuotaCache = { at: 0, data: null }
+
+// 汇率：按小时缓存，取不到就沿用上一次（再不行用 DEFAULT_FX）。
+// 价格是按美元标价再折算的，汇率错一点不影响量级，但不能每次请求都去拉一次。
+let fxCache = { at: 0, value: DEFAULT_FX, source: 'fallback' }
+async function currentFx() {
+  if (fxCache.at && Date.now() - fxCache.at < FX_TTL_MS) return fxCache
+  try {
+    const r = await fetch(FX_URL, { signal: AbortSignal.timeout(8000) })
+    const j = await r.json()
+    const v = Number(j?.rates?.CNY)
+    if (Number.isFinite(v) && v > 1 && v < 30) fxCache = { at: Date.now(), value: v, source: 'er-api' }
+  } catch {
+    // 网络断/接口挂了：保留旧值，只是不再刷新时间，下一轮还会试
+    if (!fxCache.at) fxCache = { at: Date.now(), value: DEFAULT_FX, source: 'fallback' }
+  }
+  return fxCache
+}
+
+function openCodeGoKey() {
+  try {
+    const db = new DatabaseSync(OC_DB, { readOnly: true })
+    try {
+      const row = db.prepare("select value from credential where integration_id='opencode-go' and active=1 order by time_updated desc limit 1").get()
+      if (row && row.value) {
+        const v = JSON.parse(row.value)
+        const k = v.key || v.token
+        if (k) return k
+      }
+    } finally { db.close() }
+  } catch {}
+  try {
+    const j = JSON.parse(readFileSync(OC_AUTH, 'utf8'))
+    const k = j['opencode-go'] && (j['opencode-go'].key || j['opencode-go'].token)
+    if (k) return k
+  } catch {}
+  return null
+}
+
+// 直连可能偶发断（跨境线路），失败时退回走 muse-proxy 的同一路径（它经出口代理转发）
+async function fetchGoUsage(key) {
+  const headers = { Accept: 'application/json', Authorization: 'Bearer ' + key, 'User-Agent': 'qw-gateway' }
+  let lastErr = null
+  for (const url of [GO_USAGE_URL, MUSE_BASE + '/zen/go/v1/usage']) {
+    for (let i = 0; i < 2; i++) {
+      try {
+        const r = await fetch(url, { headers, signal: AbortSignal.timeout(12000) })
+        if (!r.ok) throw new Error('HTTP ' + r.status)
+        return await r.json()
+      } catch (e) { lastErr = e }
+    }
+  }
+  throw lastErr || new Error('fetch failed')
+}
+
+async function goQuota(force = false) {
+  if (!force && goQuotaCache.data && Date.now() - goQuotaCache.at < (goQuotaCache.data.ok ? GO_QUOTA_MS : 60 * 1000)) return goQuotaCache.data
+  const key = openCodeGoKey()
+  if (!key) {
+    goQuotaCache = { at: Date.now(), data: { ok: false, error: '未找到 opencode-go 凭据', at: Date.now() } }
+    return goQuotaCache.data
+  }
+  try {
+    const u = (await fetchGoUsage(key))?.usage || {}
+    const windows = [['5h', '5 小时', u.rolling], ['week', '本周', u.weekly], ['month', '本月', u.monthly]]
+      .filter(([, , w]) => w && typeof w.percent === 'number')
+      .map(([id, label, w]) => ({
+        id, label,
+        percent: Math.max(0, Math.min(100, Number(w.percent))),
+        resetAt: Date.parse(w.resetsAt) || null,
+        status: w.status || '',
+      }))
+    if (!windows.length) throw new Error('响应里没有额度窗口')
+    goQuotaCache = { at: Date.now(), data: { ok: true, windows, at: Date.now() } }
+  } catch (e) {
+    goQuotaCache = { at: Date.now(), data: { ok: false, error: redact(e.message || String(e)), at: Date.now() } }
+  }
+  return goQuotaCache.data
+}
+
+// 托管 muse-proxy：一个 systemd 单元管两个进程。
+// 代理是 OpenCode 的唯一入口（8788），网关只负责拉起/重拉；健康检查以 /__health 为准。
+const MUSE_BIN = process.env.MUSE_PROXY_BIN || path.join(os.homedir(), '.local/bin/muse-proxy')
+const MUSE_ENV_FILE = process.env.MUSE_PROXY_ENV_FILE || path.join(os.homedir(), '.config/muse-proxy/env')
+const MUSE_LOG = process.env.MUSE_PROXY_LOG || path.join(os.homedir(), '.local/share/muse-proxy.log')
+let museChild = null
+let museStopping = false
+
+function readEnvFile(file) {
+  const out = {}
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const t = line.trim()
+      if (!t || t.startsWith('#')) continue
+      const i = t.indexOf('=')
+      if (i < 1) continue
+      out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^['"]|['"]$/g, '')
+    }
+  } catch {}
+  return out
+}
+
+async function museUp(ms = 2000) {
+  try {
+    const r = await fetch(MUSE_BASE + '/__health', { signal: AbortSignal.timeout(ms) })
+    return r.ok
+  } catch { return false }
+}
+
+function startMuse() {
+  if (museStopping || museChild) return
+  if (!existsSync(MUSE_BIN)) { log({ type: 'muse_spawn', ok: false, error: '缺少 ' + MUSE_BIN }); return }
+  let fd = 'ignore'
+  try { fd = openSync(MUSE_LOG, 'a') } catch {}
+  let child
+  try {
+    child = spawn(MUSE_BIN, [], { env: { ...process.env, ...readEnvFile(MUSE_ENV_FILE) }, stdio: ['ignore', fd, fd] })
+  } catch (e) {
+    log({ type: 'muse_spawn', ok: false, error: redact(e.message) })
+    return
+  }
+  museChild = child
+  log({ type: 'muse_spawn', pid: child.pid })
+  child.on('error', e => log({ type: 'muse_spawn', ok: false, error: redact(e.message) }))
+  child.on('exit', (code, signal) => {
+    museChild = null
+    if (fd !== 'ignore') { try { closeSync(fd) } catch {} }
+    if (museStopping) return
+    log({ type: 'muse_exit', code, signal })
+    setTimeout(startMuse, 3000).unref()
+  })
+}
+
+async function restartMuse(waitMs = 10000) {
+  if (museChild) {
+    museChild.kill('SIGTERM')
+    for (let i = 0; i < 25 && museChild; i++) await new Promise(r => setTimeout(r, 200))
+    if (museChild) museChild.kill('SIGKILL')
+  }
+  museStopping = false
+  startMuse()
+  const deadline = Date.now() + waitMs
+  while (Date.now() < deadline) {
+    if (await museUp(1500)) { proxyCache = { at: 0, data: null }; clashDelay = { at: 0, value: null }; return true }
+    await new Promise(r => setTimeout(r, 400))
+  }
+  return false
+}
+
+// 看门狗：代理没起来就补拉（systemd 只有一个单元，进程由这里托管）
+setInterval(async () => {
+  if (museStopping || museChild) return
+  if (!(await museUp(2000))) startMuse()
+}, 15000).unref()
+
+let proxyCache = { at: 0, data: null }
+let clashDelay = { at: 0, value: null }
+
+async function museGet(path, ms = 3000) {
+  const r = await fetch(MUSE_BASE + path, { signal: AbortSignal.timeout(ms) })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+async function proxyInfo() {
+  if (proxyCache.data && Date.now() - proxyCache.at < 800) return proxyCache.data
+  let info
+  try {
+    const h = await museGet('/__health')
+    if (!clashDelay.value || Date.now() - clashDelay.at > 60000) {
+      try {
+        const r = await fetch(MUSE_BASE + '/__clash-delay', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          signal: AbortSignal.timeout(8000),
+        })
+        const j = await r.json()
+        if (r.ok && typeof j.delay_ms === 'number') clashDelay = { at: Date.now(), value: { ms: j.delay_ms, node: j.node || '' } }
+      } catch {}
+    }
+    const t = h.traffic || {}
+    // 先把会话 id 批量补上标题与累计用量（查不到的下一轮再试，不阻塞本次响应）
+    const sessionIds = (h.requests?.recent || []).map(r => r.session)
+    lookupSessionTitles(sessionIds)
+    lookupSessionTotals(sessionIds)
+    const fx = (await currentFx()).value
+    info = {
+      ok: true,
+      base: MUSE_BASE,
+      upstream: h.upstream || '',
+      proxy: h.proxy || '',
+      node: h.autoswitch?.now || '',
+      nodeBlocked: !!h.autoswitch?.now_blocked,
+      delayMs: clashDelay.value?.ms ?? null,
+      traffic: { up: t.up_bytes || 0, down: t.down_bytes || 0, rate: (t.up_rate || 0) + (t.down_rate || 0) },
+      active: (h.requests?.active || []).length,
+      preflight: h.preflight ? { ok: h.preflight.ok, failures: h.preflight.failures || 0, lastRun: h.preflight.last_run || '', err: h.preflight.err || '' } : null,
+      lastError: h.last_error?.error || '',
+      routes: {
+        musePrefixes: h.model_prefixes || [],
+        goStep5Route: h.go?.step5_route || '',
+        goStep5Model: h.go?.qw_step5_model || '',
+        goFlashTarget: h.go?.qwen38_target || '',
+        qwGateway: h.go?.qw_gateway || '',
+      },
+      recent: (h.requests?.recent || []).slice(0, 200).map(r => {
+        const cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx)
+        return {
+          sid: r.sid, at: r.at, atMs: Number(r.at_ms) || Date.parse(String(r.at || '').replace(' ', 'T')) || 0, path: r.path || '', model: r.model || '', clientModel: r.client_model || r.model || '',
+          account: r.account || '', route: r.route || '', outcome: r.outcome || '',
+          ms: Math.round((r.total_s || 0) * 1000), firstMs: r.first_ms ?? null, bytes: r.bytes || 0, size: r.size || 0, error: r.error || '',
+          // token 与缓存命中：面板据此判断「这条到底吃上缓存没有」
+          promptTokens: r.prompt_tokens ?? null, cachedTokens: r.cached_tokens ?? null, completionTokens: r.completion_tokens ?? null,
+          // 人民币成本（按官网标准价折汇率）；无 token 或未知模型时为 null
+          cny: cost ? Math.round(cost.cny * 1e6) / 1e6 : null,
+          usd: cost ? cost.usd : null,
+          missTokens: cost ? cost.miss : null,
+          sessionId: r.session || '',
+          sessionTitle: sessionTitles.get(r.session) || '',
+        }
+      }),
+      fx: Math.round(fx * 100) / 100,
+      // 每个会话在库里的全部累计（不只是窗口内 200 条），组头总价用它。
+      // tokens 是整段累计，total 是按该会话涉及的各模型单价分别算再相加。
+      // 近 30 分钟花费：逐条按标价计价，返回金额 + 条数 + 冷启动数
+      window30: windowCost(h.requests?.recent, 30, fx),
+      // 大会话缓存拦截：面板据此弹常驻提示。hits 是进程内累计次数。
+      cacheGuard: {
+        mode: CACHE_GUARD_MODE,
+        minTokens: CACHE_GUARD_MIN_TOKENS,
+        hits: cacheGuardHits,
+        last: cacheGuardLast,
+      },
+      sessions: Object.fromEntries([...new Set(sessionIds.filter(Boolean))].map(id => {
+        const t = sessionTotals.get(id)
+        const has = !!t && Object.keys(t.byModel || {}).length > 0
+        const cost = has ? sessionCost(t.byModel, fx) : null
+        return [id, {
+          title: sessionTitles.get(id) || '',
+          // 库里查不到这个会话（hash 形式的外部会话、或被清理过）时给 null，
+          // 让面板回退到「窗口内求和」，而不是谎报 0 元。
+          cny: has ? Math.round(cost.cny * 1e6) / 1e6 : null,
+          unpriced: has ? cost.unpriced : 0,
+          models: has ? cost.parts.map(p => p.model) : [],
+        }]
+      })),
+      usage: h.usage || null,
+    }
+  } catch (e) {
+    info = { ok: false, base: MUSE_BASE, error: redact(e.message) }
+  }
+  proxyCache = { at: Date.now(), data: info }
+  return info
+}
+
+async function proxyAction(op) {
+  if (op === 'speedtest') {
+    const r = await fetch(MUSE_BASE + '/__clash-refresh', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      signal: AbortSignal.timeout(120000),
+    }).catch(e => ({ ok: false, status: 0, text: async () => String(e.message) }))
+    const body = await r.text().catch(() => '')
+    if (!r.ok) return { ok: false, error: `测速失败 HTTP ${r.status} ${body.slice(0, 120)}` }
+    let j = null
+    try { j = JSON.parse(body) } catch {}
+    const c = j?.clash || null
+    clashDelay = { at: 0, value: null }
+    proxyCache = { at: 0, data: null }
+    return { ok: true, message: c?.switched_to ? `已切到最快 ${c.switched_to}` : (c?.top?.length ? `已是最快 ${c.top[0].name}` : '测速完成') }
+  }
+  if (op === 'restart') {
+    const ok = await restartMuse()
+    return ok ? { ok: true, message: '代理已重启' } : { ok: false, error: '重启后 8788 仍不可达，见 ~/.local/share/muse-proxy.log' }
+  }
+  return { ok: false, error: '未知操作' }
+}
+
 // ---------- 路由 ----------
+// 局域网访问防护：本机（回环）免验证；其他来源要 HTTP Basic 密码（QW_PANEL_PASS，未设置则不启用）。
+// /v1/* 用各自的 Bearer key，不套 Basic，免得客户端配置变复杂。
+const PANEL_PASS = process.env.QW_PANEL_PASS || ''
+const isLoopback = req => {
+  const a = req.socket.remoteAddress || ''
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1'
+}
+function panelAllowed(req) {
+  if (!PANEL_PASS || isLoopback(req)) return true
+  const raw = String(req.headers.authorization || '')
+  if (!raw.startsWith('Basic ')) return false
+  const decoded = Buffer.from(raw.slice(6), 'base64').toString('utf8')
+  const i = decoded.indexOf(':')
+  return i >= 0 && decoded.slice(i + 1) === PANEL_PASS
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
   const p = url.pathname
   try {
-    // 管理页
-    if (p === '/admin' || p === '/admin/') {
-      const fresh = path.join(ROOT, 'panel.html')
-      const html = readFileSync(existsSync(fresh) ? fresh : path.join(ROOT, 'admin.html'))
-      return text(res, 200, html, 'text/html; charset=utf-8')
+    if (!p.startsWith('/v1/') && !panelAllowed(req)) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="qw-gateway"', 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
+      return res.end('需要密码')
     }
-    // 旧版面板保留一份入口
-    if (p === '/admin/legacy') {
-      const html = readFileSync(path.join(ROOT, 'admin.html'))
-      return text(res, 200, html, 'text/html; charset=utf-8')
+
+    // 管理页（单页控制台）
+    if (p === '/' || p === '/admin' || p === '/admin/') {
+      return text(res, 200, readFileSync(path.join(ROOT, 'panel.html')), 'text/html; charset=utf-8')
     }
 
     // 管理 API
     if (p.startsWith('/admin/api/')) {
       const action = p.slice('/admin/api/'.length)
-      const bearer = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '') || url.searchParams.get('token') || ''
-
-      // ---- 无需登录的三个端点 ----
-      if (action === 'login' && req.method === 'POST') {
-        const { password } = await readBody(req)
-        if (!panelAuth.verify(password)) { await sleep(300); return json(res, 401, { error: '密码不正确' }) }
-        return json(res, 200, { ok: true, token: panelAuth.issue(), expiresIn: Math.floor(panelAuth.ttlMs / 1000) })
-      }
-      if (action === 'session' && req.method === 'GET') {
-        const ok = bearer === ADMIN_TOKEN || panelAuth.check(bearer)
-        return json(res, 200, { ok })
-      }
-
-      if (!(bearer === ADMIN_TOKEN || panelAuth.check(bearer))) return json(res, 401, { error: '未登录或会话已过期' })
-
-      if (action === 'logout' && req.method === 'POST') {
-        panelAuth.revoke(bearer)
-        return json(res, 200, { ok: true })
-      }
-      if (action === 'password' && req.method === 'POST') {
-        const { current, next } = await readBody(req)
-        if (!panelAuth.verify(current)) return json(res, 400, { error: '当前密码不正确' })
-        if (!next || String(next).length < 6) return json(res, 400, { error: '新密码至少 6 位' })
-        panelAuth.setPassword(String(next))
-        return json(res, 200, { ok: true, token: panelAuth.issue() })
-      }
 
       if (action === 'state' && req.method === 'GET') {
+        // 面板开着就顺手把余额刷一遍：不等待（上游慢不能拖住 state），
+        // 服务端节流，多开标签也只打一次上游。下一次轮询就能看到新数。
+        touchQuota().catch(() => {})
         const rt = runtimeInfo()
+        // 主力号 = 手动指定优先否则列表顺序第一个可用
+        const primary = effectivePrimary()
         return json(res, 200, {
+          primaryId: primary ? primary.id : null,
+          manualPrimary: !!state.primaryId,
+          // 手动指定的号还在但暂时不可用（额度低/用尽）时，让面板说清「是它被跳过」，
+          // 而不是让人以为主力选择又被重置了。
+          manualPrimaryId: state.primaryId || null,
+          manualPrimaryStatus: state.primaryId
+            ? (state.accounts.find(a => a.id === state.primaryId)?.status ?? null)
+            : null,
           runtime: { ok: rt.ok, error: rt.error, version: rt.version, releaseVersion: rt.releaseVersion, sha256: rt.sha256, bytes: rt.bytes, wasmPath: rt.wasmPath },
-          accounts: state.accounts.map(publicAccount),
+          // 主力号始终排第一位（面板按这个顺序渲染，避免手动切换后看起来“又切回去了”）
+          accounts: [...state.accounts].sort((a, b) =>
+            (a.id === (primary?.id) ? -1 : 0) - (b.id === (primary?.id) ? -1 : 0)
+          ).map(publicAccount),
           keys: state.keys.map(k => ({ ...k, key: k.key.slice(0, 8) + '…' + k.key.slice(-4) })),
           models: Object.entries(PUBLIC_MODELS).map(([id, upstream]) => ({ id, name: MODELS[upstream]?.name ?? id, limit: MODELS[upstream]?.limit })),
+          // 手动主力被跳过时给出原因：该号在该模型上正被上游限流（429 短时冷却）
+          cooling: modelCooldowns.active().map(c => ({
+            account: state.accounts.find(a => a.id === c.accId)?.name || '',
+            model: c.model, waitSec: c.waitSec,
+          })),
           stats: {
             accounts: state.accounts.length,
-            usable: state.accounts.filter(a => a.status === 'ok').length,
+            // 与选号逻辑同口径：有令牌、非 claimOnly、且不在 quota_low/quota_exhausted。
+            // 之前只数 status==='ok'，会把 quota_low 算成可用，面板「没有可用账号」永远不触发。
+            usable: state.accounts.filter(usableAccount).length,
             remaining: state.accounts.reduce((s, a) => s + (a.quota?.remaining ?? 0), 0),
+            usedToday: +state.accounts.reduce((s, a) => s + (a.quota?.used ?? 0), 0).toFixed(4),
             requests: state.keys.reduce((s, k) => s + (k.requests ?? 0), 0),
           },
         })
@@ -473,15 +1011,6 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { account: publicAccount(acc) })
       }
 
-      if (action === 'account/claim' && req.method === 'POST') {
-        const { id } = await readBody(req)
-        const acc = state.accounts.find(a => a.id === id)
-        if (!acc) return json(res, 404, { error: '账号不存在' })
-        const r = await claimAccount(acc, { force: true })
-        saveState()
-        return json(res, 200, { ok: r.ok, claim: r, account: publicAccount(acc) })
-      }
-
       if (action === 'account/fingerprint' && req.method === 'POST') {
         const { id } = await readBody(req)
         const acc = state.accounts.find(a => a.id === id)
@@ -492,9 +1021,24 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, account: publicAccount(acc) })
       }
 
+      if (action === 'account/primary' && req.method === 'POST') {
+        // 面板点击账号名切换主力：传 id 设为手动主力传空恢复自动顺序
+        const { id } = await readBody(req)
+        if (!id) state.primaryId = null
+        else {
+          const acc = state.accounts.find(a => a.id === id)
+          if (!acc) return json(res, 404, { error: '账号不存在' })
+          state.primaryId = id
+        }
+        saveState()
+        const primary = effectivePrimary()
+        return json(res, 200, { ok: true, primaryId: primary ? primary.id : null, manual: !!state.primaryId })
+      }
+
       if (action === 'account/delete' && req.method === 'POST') {
         const { id } = await readBody(req)
         state.accounts = state.accounts.filter(a => a.id !== id)
+        if (state.primaryId === id) state.primaryId = null
         saveState()
         return json(res, 200, { ok: true })
       }
@@ -529,6 +1073,21 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true })
       }
 
+      if (action === 'go' && req.method === 'GET') {
+        return json(res, 200, await goQuota(url.searchParams.get('force') === '1'))
+      }
+
+      if (action === 'proxy' && req.method === 'GET') {
+        return json(res, 200, await proxyInfo())
+      }
+
+      if (action === 'proxy/action' && req.method === 'POST') {
+        const { op } = await readBody(req)
+        const r = await proxyAction(op)
+        log({ type: 'proxy_action', op, ok: !!r.ok, message: r.message || r.error || '' })
+        return json(res, r.ok ? 200 : 502, r)
+      }
+
       if (action === 'logs' && req.method === 'GET') {
         const n = Math.min(Number(url.searchParams.get('n') || 100), 1000)
         if (!existsSync(LOG_FILE)) return json(res, 200, { logs: [] })
@@ -536,70 +1095,16 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { logs: lines.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) })
       }
 
-      if (action === 'stats' && req.method === 'GET') {
-        // 用量统计：近 24h 按小时、按模型、按账号、今日汇总
-        const now = Date.now()
-        const hourStart = now - (now % 3600000)
-        const buckets = new Map()
-        for (let i = 23; i >= 0; i--) {
-          const t = hourStart - i * 3600000
-          buckets.set(t, { t, n: 0, err: 0, ms: 0 })
-        }
-        const byModel = new Map(), byAccount = new Map(), byModelToday = new Map()
-        let total = 0, errors = 0, today = 0, todayErr = 0, msSum = 0, msN = 0
-        const lat = []
-        const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
-        if (existsSync(LOG_FILE)) {
-          for (const line of readFileSync(LOG_FILE, 'utf8').split('\n')) {
-            if (!line.trim()) continue
-            let l; try { l = JSON.parse(line) } catch { continue }
-            if (l.type !== 'chat' && l.type !== 'chat_error') continue
-            total++
-            const isErr = l.type === 'chat_error'
-            if (isErr) errors++
-            if (l.ms) { msSum += l.ms; msN++; lat.push(l.ms) }
-            if (l.ts >= dayStart.getTime()) { today++; if (isErr) todayErr++ }
-            const b = buckets.get(l.ts - (l.ts % 3600000))
-            if (b) { b.n++; if (isErr) b.err++; if (l.ms) b.ms += l.ms }
-            const mk = l.model || 'unknown'
-            const cur = byModel.get(mk) || { model: mk, n: 0, err: 0, msSum: 0, msN: 0 }
-            cur.n++; if (isErr) cur.err++
-            if (l.ms) { cur.msSum += l.ms; cur.msN++ }
-            byModel.set(mk, cur)
-            if (l.ts >= dayStart.getTime()) {
-              const tc = byModelToday.get(mk) || { model: mk, n: 0, err: 0 }
-              tc.n++; if (isErr) tc.err++
-              byModelToday.set(mk, tc)
-            }
-            const ak = l.account || 'unknown'
-            const ac = byAccount.get(ak) || { account: ak, n: 0, err: 0 }
-            ac.n++; if (isErr) ac.err++
-            byAccount.set(ak, ac)
-          }
-        }
-        lat.sort((a, b) => a - b)
-        const p95 = lat.length ? lat[Math.min(lat.length - 1, Math.floor(lat.length * 0.95))] : 0
-        return json(res, 200, {
-          hourly: [...buckets.values()].sort((a, b) => a.t - b.t).map(b => ({ ...b, avgMs: b.n ? Math.round(b.ms / b.n) : 0 })),
-          byModel: [...byModel.values()].sort((a, b) => b.n - a.n).map(m => ({ model: m.model, n: m.n, err: m.err, avgMs: m.msN ? Math.round(m.msSum / m.msN) : 0 })),
-          byModelToday: [...byModelToday.values()].sort((a, b) => b.n - a.n),
-          byAccount: [...byAccount.values()].sort((a, b) => b.n - a.n),
-          total, errors, today, todayErr,
-          avgMs: msN ? Math.round(msSum / msN) : 0,
-          p95Ms: p95,
-          successRate: total ? Number(((total - errors) / total).toFixed(4)) : 1,
-        })
-      }
 
       if (action === 'bulk' && req.method === 'POST') {
-        // 批量：全部刷新余额 / 全部领取每日积分（面板不要为每个号发一次请求）
+        // 批量刷新余额（面板不要为每个号发一次请求）
         const { op } = await readBody(req)
-        if (!['refresh', 'claim'].includes(op)) return json(res, 400, { error: '未知操作' })
+        if (op === 'refresh') await syncCatalogFromUpstream().catch(() => null)
+        if (op !== 'refresh') return json(res, 400, { error: '未知操作' })
         const out = []
         for (const acc of state.accounts) {
           try {
-            if (op === 'refresh') await refreshAccount(acc, { force: true })
-            else await claimAccount(acc, { force: true })
+            await refreshAccount(acc, { force: true })
             out.push({ id: acc.id, email: acc.email || acc.uid, ok: true })
           } catch (e) {
             out.push({ id: acc.id, email: acc.email || acc.uid, ok: false, error: redact(e.message) })
@@ -609,93 +1114,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, results: out })
       }
 
-      if (action === 'usage' && req.method === 'GET') {
-        // 近 N 天用量：按日 + 按模型聚合（面板「用量」页）
-        const days = Math.min(Math.max(Number(url.searchParams.get('days') || 7), 1), 30)
-        const since = new Date(); since.setHours(0, 0, 0, 0); since.setDate(since.getDate() - (days - 1))
-        const byDay = new Map(), byModel = new Map(), byKey = new Map()
-        let total = 0, errs = 0, msSum = 0, msN = 0, tokens = 0
-        if (existsSync(LOG_FILE)) {
-          for (const line of readFileSync(LOG_FILE, 'utf8').split('\n')) {
-            if (!line.trim()) continue
-            let l; try { l = JSON.parse(line) } catch { continue }
-            if (l.type !== 'chat' && l.type !== 'chat_error') continue
-            if (l.ts < since.getTime()) continue
-            const day = new Date(l.ts + 8 * 3600 * 1000).toISOString().slice(0, 10)
-            const isErr = l.type === 'chat_error'
-            total++; if (isErr) errs++
-            if (l.ms) { msSum += l.ms; msN++ }
-            if (l.tokens) tokens += l.tokens
-            const d = byDay.get(day) || { day, n: 0, err: 0, tokens: 0, msSum: 0, msN: 0 }
-            d.n++; if (isErr) d.err++; if (l.tokens) d.tokens += l.tokens; if (l.ms) { d.msSum += l.ms; d.msN++ }
-            byDay.set(day, d)
-            const mk = l.model || 'unknown'
-            const m = byModel.get(mk) || { model: mk, n: 0, err: 0, tokens: 0 }
-            m.n++; if (isErr) m.err++; if (l.tokens) m.tokens += l.tokens
-            byModel.set(mk, m)
-            const kk = l.key || '—'
-            const k = byKey.get(kk) || { key: kk, n: 0, err: 0 }
-            k.n++; if (isErr) k.err++
-            byKey.set(kk, k)
-          }
-        }
-        return json(res, 200, {
-          days,
-          total, errors: errs, tokens,
-          avgMs: msN ? Math.round(msSum / msN) : 0,
-          byDay: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)).map(d => ({ ...d, avgMs: d.msN ? Math.round(d.msSum / d.msN) : 0 })),
-          byModel: [...byModel.values()].sort((a, b) => b.n - a.n),
-          byKey: [...byKey.values()].sort((a, b) => b.n - a.n),
-        })
-      }
 
-      if (action === 'settings' && req.method === 'GET') {
-        return json(res, 200, {
-          settings: { claimEnabled: state.settings?.claimEnabled !== false },
-          runtime: { version: runtimeInfo().version, releaseVersion: runtimeInfo().releaseVersion, port: PORT },
-        })
-      }
-      if (action === 'settings' && req.method === 'POST') {
-        const body = await readBody(req)
-        state.settings = { ...(state.settings || {}) }
-        if (typeof body.claimEnabled === 'boolean') state.settings.claimEnabled = body.claimEnabled
-        saveState()
-        return json(res, 200, { ok: true, settings: { claimEnabled: state.settings.claimEnabled !== false } })
-      }
-
-      if (action === 'models/health' && req.method === 'GET') {
-        return json(res, 200, { health: state.modelHealth || {} })
-      }
-      if (action === 'models/health' && req.method === 'POST') {
-        // 逐个模型真实打一条，记录可用性与耗时（套餐不含的会回 Model is not available for this user）
-        const rt = runtimeInfo()
-        if (!rt.ok) return json(res, 400, { error: rt.error })
-        const names = Object.keys(PUBLIC_MODELS)
-        const health = { ...(state.modelHealth || {}) }
-        const out = []
-        for (const name of names) {
-          const hit = resolveModel(name)
-          const acc = pickAccount()
-          if (!hit || !acc) { out.push({ model: name, ok: false, error: 'no account' }); continue }
-          const t0 = Date.now()
-          try {
-            const up = await chatResponse(
-              { model: hit.upstream, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16, stream: false },
-              acc, rt, { signer: prepareQwenworkInfer })
-            const raw = await up.text()
-            let msg = raw
-            try { const j = JSON.parse(raw); msg = j?.choices?.[0]?.message?.content ?? j?.error?.message ?? raw } catch {}
-            const ok = up.status === 200
-            health[name] = { ok, upstream: hit.upstream, status: up.status, ms: Date.now() - t0, at: Date.now(), error: ok ? '' : String(msg).slice(0, 120) }
-          } catch (e) {
-            health[name] = { ok: false, status: 0, ms: Date.now() - t0, at: Date.now(), error: redact(e.message || String(e)).slice(0, 120) }
-          }
-          out.push({ model: name, ...health[name] })
-        }
-        state.modelHealth = health
-        saveState()
-        return json(res, 200, { ok: true, results: out })
-      }
 
       if (action === 'import' && req.method === 'POST') {
         // 从本机客户端 / 手工粘贴导入账号：只要 access(+refresh) 就够，自带 uid/email 可选
@@ -735,7 +1154,7 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'test' && req.method === 'POST') {
         // 后台「试跑」：非流式打一条，回耗时与正文，用来验证新档位能否出字
-        const { model = 'qwen3.8max', prompt = '用一句话介绍你自己', upstream } = await readBody(req)
+        const { model = 'qwen3.8-flash', prompt = '用一句话介绍你自己', upstream } = await readBody(req)
         // upstream 直传：用来试还没收录的上游档位名（排障/挖新模型）
         const hit = upstream
           ? { publicModel: String(upstream), upstream: String(upstream) }
@@ -800,38 +1219,67 @@ const server = http.createServer(async (req, res) => {
 })
 
 const HOST = process.env.HOST || '0.0.0.0'
+
+// 先确保 8788 没被别人占着（旧 systemd 单元若还开着会撞端口），再拉起代理
+startMuse()
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    museStopping = true
+    if (museChild) { try { museChild.kill('SIGTERM') } catch {} }
+    setTimeout(() => process.exit(0), 400)
+  })
+}
+
 server.listen(PORT, HOST, () => {
   const rt = runtimeInfo()
   console.log(`[qwenwork2api] listening :${PORT}`)
-  console.log(`[qwenwork2api] admin  http://127.0.0.1:${PORT}/admin?token=${ADMIN_TOKEN}`)
+  console.log(`[qwenwork2api] panel  http://127.0.0.1:${PORT}/`)
   console.log(`[qwenwork2api] wasm   ${rt.ok ? 'OK ' + rt.sha256.slice(0, 16) + ' ' + rt.bytes + 'B' : 'MISSING ' + rt.error}`)
 })
+
+// 官方目录同步：把 chat-modes-v2 里新增的上游键补进放行名单（只增不减）。
+// 解决客户端升级改名滞后问题（如 step-5-preview → step-5）；可用性仍由上游按套餐判定。
+async function syncCatalogFromUpstream() {
+  try {
+    const acc = (state.accounts || []).find(a => a && a.access && !a.claimOnly)
+    if (!acc) return { ok: false, reason: 'no account' }
+    const list = await fetchCatalog({ token: acc.access })
+    const added = []
+    for (const m of list) {
+      const key = m && m.key
+      if (!key) continue
+      let isNew = false
+      if (!PUBLIC_MODELS[key]) { PUBLIC_MODELS[key] = key; isNew = true }
+      const disp = m.i18n && m.i18n.display_name
+      const display = (disp && (disp.zh || disp.en)) || key
+      if (registerCatalogModel(key, { display, maxIn: m.max_input_tokens })) isNew = true
+      if (isNew) added.push(key)
+    }
+    if (added.length) { saveState(); log({ type: 'catalog_sync', added }) }
+    return { ok: true, added, total: list.length }
+  } catch (e) { return { ok: false, reason: String((e && e.message) || e).slice(0, 120) } }
+}
+
 
 // 启动时补齐设备画像与指纹盐值（老账号没有这两个字段）
 for (const acc of state.accounts) { try { ensureDevice(acc) } catch {} }
 saveState()
 
-// 启动后 45 秒补一次当日领取（错峰，别跟首屏请求抢），之后每小时检查一次
-setTimeout(() => { (async () => {
-  if (state.settings?.claimEnabled === false) return
-  for (const acc of state.accounts) {
-    try { await claimAccount(acc) } catch (e) { log({ type: 'claim_error', account: acc.email || acc.uid, error: redact(e.message) }) }
-  }
-  saveState()
-})() }, 45 * 1000).unref()
-setInterval(async () => {
-  if (state.settings?.claimEnabled === false) return
-  for (const acc of state.accounts) {
-    if (acc.claim?.date === today() && acc.claim?.ok) continue
-    try { await claimAccount(acc) } catch (e) { log({ type: 'claim_error', account: acc.email || acc.uid, error: redact(e.message) }) }
-  }
-  saveState()
-}, 60 * 60 * 1000).unref()
+setTimeout(() => { syncCatalogFromUpstream().catch(() => null) }, 45 * 1000).unref()
 
-// 定时刷新余额（默认 10 分钟）
-const REFRESH_MS = Number(process.env.REFRESH_MS || 10 * 60 * 1000)
-setInterval(async () => {
-  for (const acc of state.accounts) {
-    try { await refreshAccount(acc) } catch (e) { log({ type: 'refresh_error', account: acc.email || acc.uid, error: redact(e.message) }) }
-  }
-}, REFRESH_MS).unref()
+// 余额低频修正：默认 30 分钟一把（QW_BALANCE_REFRESH_MS=0 关闭）
+const BALANCE_REFRESH_MS = Math.max(0, Number(process.env.QW_BALANCE_REFRESH_MS || 30 * 60 * 1000))
+if (BALANCE_REFRESH_MS > 0) {
+  setInterval(async () => {
+    for (const acc of state.accounts) {
+      try { await refreshAccount(acc) } catch (e) { log({ type: 'refresh_error', account: acc.email || acc.uid, error: redact(e.message) }) }
+    }
+  }, BALANCE_REFRESH_MS).unref()
+}
+
+
+// 余额只做低频修正（默认 30 分钟一轮），避免频繁打上游被风控：
+//   ① 定时全量刷新（QW_BALANCE_REFRESH_MS，0 关闭）；
+//   ② 请求前仅在余额超过该间隔未更新时补刷一次（选号要看额度是否耗尽）；
+//   ③ 面板手动刷新 / 全部刷新余额。
+// 单条消息的积分消耗不再计算：上游只返回 remaining，差值受并发与赠送到账干扰，算不准。
