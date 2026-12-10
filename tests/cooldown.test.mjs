@@ -136,3 +136,42 @@ test('finalError：上游 429 且整档冷却时替换成可执行文案，其�
   const noneAcc = finalError(null, [], { model: 'deepseek-flash', cooldowns })
   assert.match(noneAcc.message, /尚未添加任何/)
 })
+
+test('顺序耗尽：余额高低不影响优先级，先加的号先用', () => {
+  const cooldowns = createModelCooldowns()
+  const rich = acc('rich', { quota: { remaining: 900 } })
+  const poor = acc('poor', { quota: { remaining: 100 } })
+  // 先加 poor：无论余额多少都该选中先加的 poor
+  assert.equal(pickAccount([poor, rich], { model: 'step-5', cooldowns })?.id, 'poor')
+  assert.equal(pickAccount([rich, poor], { model: 'step-5', cooldowns })?.id, 'rich')
+})
+
+test('顺序耗尽：主力冷却时临时让路，恢复后回到主力', () => {
+  const cooldowns = createModelCooldowns()
+  const a = acc('a', { quota: { remaining: 900 } })
+  const b = acc('b', { quota: { remaining: 100 } })
+  assert.equal(pickAccount([a, b], { model: 'step-5', cooldowns })?.id, 'a')
+  cooldowns.note('a', 'step-5')
+  assert.equal(pickAccount([a, b], { model: 'step-5', cooldowns })?.id, 'b')
+  cooldowns.clear('a', 'step-5')
+  assert.equal(pickAccount([a, b], { model: 'step-5', cooldowns })?.id, 'a')
+})
+
+// ---------- 低于上游预扣线（quota_low）----------
+test('低于预扣线的号不派单：选号直接跳过，不再每条请求撞一次 402', async () => {
+  const { pickAccount } = await import('../lib/cooldown.mjs')
+  const accounts = [
+    { id: 'a', access: 'x', status: 'quota_low', quota: { remaining: 4.89 } },
+    { id: 'b', access: 'x', status: 'ok', quota: { remaining: 200 } },
+  ]
+  assert.equal(pickAccount(accounts, {}).id, 'b')
+  assert.equal(pickAccount([accounts[0]], {}), null)
+})
+
+test('全部号都在预扣线以下：文案说清是「低于预扣线」而不是「额度用尽」', async () => {
+  const { unavailableError } = await import('../lib/cooldown.mjs')
+  const accounts = [{ id: 'a', access: 'x', status: 'quota_low', quota: { remaining: 4.89 } }]
+  const e = unavailableError(accounts, { model: 'deepseek-flash' })
+  assert.equal(e.status, 429)
+  assert.match(e.message, /预扣线/)
+})
