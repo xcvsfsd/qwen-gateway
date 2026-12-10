@@ -34,8 +34,8 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/jianhx189/qwenwork2api.git
-cd qwenwork2api
+git clone https://github.com/xcvsfsd/qwen-gateway.git
+cd qwen-gateway
 
 # 1) 取签名组件（唯一硬依赖，从官方 Linux 包提取）
 curl -LO https://assets.qwenwork.cn/release/latest/qwenworkcn-linux-amd64.deb
@@ -122,8 +122,8 @@ Qwen 档位照常可用，账号状态也不会被改成 `quota_exhausted`。等
 
 把下面整段丢给 Claude Code / Codex / Cursor：
 
-> 在远端 Linux 机器上帮我部署 qwenwork2api：
-> 1. `git clone https://github.com/jianhx189/qwenwork2api.git && cd qwenwork2api`
+> 在远端 Linux 机器上帮我部署 qwen-gateway：
+> 1. `git clone https://github.com/xcvsfsd/qwen-gateway.git && cd qwen-gateway`
 > 2. 下载 `https://assets.qwenwork.cn/release/latest/qwenworkcn-linux-amd64.deb`，用 `dpkg-deb -x` 解开，把 `opt/apps/QwenWorkCN/resources/qoder-auth-wasm/qoder_auth_wasm_bg.wasm` 拷到项目根目录，删掉 deb 和解包目录
 > 3. `node server.mjs`（Node ≥ 18.17），确认 `/health` 返回 `wasm:true`
 > 4. 用 PM2 常驻：`pm2 start server.mjs --name qwenwork2api && pm2 save`
@@ -131,6 +131,13 @@ Qwen 档位照常可用，账号状态也不会被改成 `quota_exhausted`。等
 
 ## License
 
-MIT。协议层来自 [tianyn1990/qwenwork-magpie](https://github.com/tianyn1990/qwenwork-magpie)（MIT），服务层与控制台由 [jianhx](https://github.com/jianhx189) 编写。
+MIT。
+
+本项目是 [jianhx189/qwenwork2api](https://github.com/jianhx189/qwenwork2api)（MIT）的改造版，
+在上游基础上重做了控制台（单页卡片看板）、加了人民币计价、大会话缓存失效拦截、
+以及本地模型代理（muse-proxy）托管。改造部分见本仓提交历史。
+
+协议层来自 [tianyn1990/qwenwork-magpie](https://github.com/tianyn1990/qwenwork-magpie)（MIT，
+与上游同源）；服务层原始实现由 [jianhx](https://github.com/jianhx189) 编写。
 
 本项目只做账号自助接入，请遵守上游服务条款；签名组件不入库，需从官方安装包自行提取。

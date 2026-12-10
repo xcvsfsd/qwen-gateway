@@ -1,21 +1,39 @@
 {
-  "name": "qwenwork2api",
+  "name": "qwen-gateway",
   "version": "2.0.0",
   "description": "把千问办公（QwenWork）的办公积分转成 OpenAI 兼容 API，自带实时看板与多档位映射",
   "type": "module",
   "main": "server.mjs",
-  "engines": { "node": ">=18.17" },
+  "engines": {
+    "node": ">=18.17"
+  },
   "scripts": {
     "start": "node server.mjs",
     "check": "node --check server.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "keywords": [
-    "qwen", "qwenwork", "千问办公", "openai", "openai-compatible",
-    "api-gateway", "reverse-proxy", "llm", "claude-code", "codex", "selfhosted"
+    "qwen",
+    "qwenwork",
+    "千问办公",
+    "openai",
+    "openai-compatible",
+    "api-gateway",
+    "reverse-proxy",
+    "llm",
+    "claude-code",
+    "codex",
+    "selfhosted"
   ],
   "license": "MIT",
-  "author": "jianhx",
-  "repository": { "type": "git", "url": "git+https://github.com/jianhx189/qwenwork2api.git" },
-  "dependencies": {}
+  "author": "liaozs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xcvsfsd/qwen-gateway.git"
+  },
+  "dependencies": {},
+  "homepage": "https://github.com/xcvsfsd/qwen-gateway",
+  "bugs": {
+    "url": "https://github.com/xcvsfsd/qwen-gateway/issues"
+  }
 }
