@@ -12,35 +12,24 @@
 
 - **一个 Base URL 打通全部档位**：`/v1/chat/completions` 直接用，Claude Code、Codex、Chatbox、DSH、OpenWebUI 都能接。
 - **零依赖**：不用 Node 之外的任何东西，不用 Docker，不用数据库，账号与用量都是本地 JSON。
-- **密码登录的控制台**：默认密码 `147369qAz`（`PANEL_PASSWORD` 可覆盖，登录后在「设置」里改），不用再复制长令牌。
-- **六个页面**：数据看板 / 用量分析 / 调用日志 / 账号 / 密钥 / 设置，5 秒自动刷新，日志页单独 8 秒轮询。
+- **大会话缓存失效拦截**：QW 按积分计费，一次 300K 全冷就要付全价。上游要到流末尾才回传 usage，等知道没命中原钱已经花了，所以网关改为**提前预测**：拿请求前部消息的指纹跟同会话上一轮比，前缀一变就判定必然全冷，直接返回 409 `cache_stale` 并说明预计花费。三个例外放行：新会话首轮、换了模型、**压缩之后**（压缩会写 `session_message` 的 `compaction` 记录，网关据此放行一次——否则会话直接被堵死）。同一前缀只拦一次，用户重试即放行。
+- **异常提示不自动消失**：额度不足/用尽、主力号被跳过、没有可用账号、签名组件缺失、代理不可达、**代理最近错误**（区分主动断开与真故障）、近 30 分钟有请求失败、缓存命中率偏低、OpenCode Go 剩余 <10%、面板数据刷新失败、操作失败、大会话缓存被中止，**所有提示一律走这个弹框**（卡片里不再常驻错误文案）。**必须点「知道了」才消失**；问题自行恢复时也会自动收起。同一问题只留一条并累加次数，第一条自动展开、其余收成一行，标题可点开收起，尽量不遮右侧表格。
+- **单页控制台**：绑 0.0.0.0:3001 供局域网访问；本机免密码，其他来源需 HTTP Basic 密码（`QW_PANEL_PASS`）。账号（点击切换主力）/ 最近请求（按会话分组，每会话 10 条，带人民币价格）。
 - **积分与钱包实时读取**：账号卡直接显示 `balance` 与各钱包余额（含有效期），刷新余额时一起更新。
-- **模型可用性自检**：设置页一键逐个真实打一条，记录每个模型在当前套餐下是否放行（`Model is not available for this user` 一眼分清是套餐问题还是链路问题）。
+- **模型代理层并入本面板**：同页展示 muse-proxy（127.0.0.1:8788）的出口节点、延迟、流量、在途与路由，可测速换最快/重启代理。
+- **一个服务跑两层**：muse-proxy（8788）由网关拉起并看门狗重拉，systemd 只留 `qw-gateway.service` 一个单元；代理挂了日志进 `~/.local/share/muse-proxy.log`。
 - **导入已有登录态**：`POST /admin/api/import {access, refresh?, uid?}` 可直接把客户端解出来的 token 灌进来，不用重新授权。
-- **每日免费积分**：接口存在时每账号每天自动领一次；**prod 主栈没有这个路由时面板会明确写「该环境无此接口」**，不会误报账号失效。
+- **每日领取已下线**：prod 主栈没有领取路由（两个号都是 unsupported）相关按钮/定时/接口全部删除。
 - **客户端指纹可切换**：一号一盐一 `machineId`，平台/架构稳定派生，客户端版本永远跟运行时一致；控制台可单号换指纹。
 - **多账号轮转**：号池按剩余积分优先挑，401 自动续期、5xx 换号重试，已向客户端写字节后绝不重试（不会重复输出）。上游 429 只冷却「该账号 × 该模型」（`QW_MODEL_COOLDOWN_MS`，默认 60s），不会把整个账号标成额度耗尽，也不影响同账号的其它档位。
 - **响应模型名改写**：上游返回内部档位名，转发时改回你请求的模型名，客户端只看到自己选的那个。
 
-## 支持的档位
+## 支持的模型（13 个，对外名 = 上游键 1:1）
 
-档位名来自官方客户端 **2.1.0** 的 `modelSelector` 枚举；中文标签取自客户端 `dynamic-text` 文案。
-
-| 对外模型名 | 上游档位 | 官方标签 |
-|---|---|---|
-| `qwenwork-lite` | `qwork-lite` | 经济 |
-| `qwenwork-standard` | `qwork-auto` | 标准 |
-| `qwenwork-advanced` | `qwork-advanced` | 高级 |
-| `qwenwork-ultimate` | `qwork-ultimate` | 旗舰 |
-| `qwenwork-enterprise` | `safety` | 企业专属 |
-| `qwen3.8-max` | `qmodel_latest` | Qwen3.8-Max |
-| `qwen3.8-max-preview` | `qwen3.8-max-preview` | Qwen3.8-Max（预览） |
-| `qwen3.6-plus` | `q35model_preview` | Qwen3.6-Plus-DogFooding |
-| `deepseek-v4-pro` | `dmodel_latest` | DeepSeek V4 Pro |
-| `glm-5.3` | `gmodel_latest` | GLM-5.3 |
-| `qwen3.8max` / `qwen3.8` | `qwork-advanced` | —（兼容旧调用） |
-
-模型名大小写不敏感（`Qwen3.8-Max` 也能用）。**具体能用哪几个由账号套餐决定**，没有权限的上游会回 403。
+以客户端「模型设置」实测为准（2026-12-10）：`qwen4-max` / `qwen3.8-max-preview` /
+`qwen3.8-flash` / `minimax-m4` / `step-5` / `glm-5.4` / `ling-3.1-flash` /
+`deepseek-flash` / `deepseek-v4-pro` / `glm-5.3` / `glm-5.3-flash` /
+`kimi-k3.1-pro` / `minimax-m3.1-flash`。旧别名已删，误调回 400 并列出可用名。
 
 ## 快速开始
 
@@ -58,24 +47,23 @@ rm -rf unpack qwenworkcn-linux-amd64.deb
 node server.mjs
 ```
 
-打开 `http://<你的地址>:4021/admin`，输密码进控制台 → 「添加账号」→ 浏览器里完成一次设备授权 → 新建令牌 → 客户端填：
+打开 `http://<你的地址>:3001/`（单页控制台；本机免密码，局域网访问要 HTTP Basic 密码 `QW_PANEL_PASS`）→ 「授权登录」→ 浏览器里完成一次设备授权 → 客户端填：
 
 ```
-Base URL : http://<你的地址>:4021/v1
-API Key  : sk-qw-...        # 控制台新建的那个
-Model    : qwenwork-advanced
+Base URL : http://<你的地址>:3001/v1
+API Key  : sk-qw-...        # 网关 data/state.json 里 keys[0].key
+Model    : qwen3.8-flash
 ```
 
 ## 控制台
 
 | 页面 | 内容 |
 |---|---|
-| 数据看板 | 今日调用 / 成功率 / 平均耗时（含 P95）/ 剩余积分，24 小时堆叠柱，模型分布，账号积分条，账号调用量，最近调用 |
-| 用量分析 | 近 7 / 14 / 30 天切换，每日趋势 + 按天明细 + 按模型 + 按密钥 |
-| 调用日志 | 全部 / 成功 / 失败 / 系统四档筛选 + 关键词搜索 |
-| 账号 | 单号领取积分 / 刷新余额 / 换指纹 / 删除；批量全部刷新、批量全部领取 |
-| 密钥 | 掩码展示、复制完整 Key、停用启用、删除；新建时只显示一次 |
-| 设置 | 改密码、每日领取开关、运行信息、退出登录 |
+| 账号 | 授权登录 / 粘贴导入 / 刷新余额 / 换指纹 / 删除；顶部汇总「今日已用 总积分」与各账号用量（按账号色区分）；当前主力号始终排第一位（点击账号名切换，持久化到 state.json）；余额每 20 秒自动刷新（服务端默认 60 秒才真打一次上游，`QW_PANEL_QUOTA_MS`） |
+| 最近请求 | **全部经过 8788 的请求**，按会话渲染成**卡片网格**（1920 宽每行 2~3 张，一屏看全所有会话，不用逐个展开）：卡片按该会话总价降序，头部是会话名 + 总价 + **模型首字节三档**（最小/最大/平均，只统计本卡内成功请求），卡内是最近 10 条。列：时间 / 路由 / 模型 / token / 缓存 / **价格** / 首字 / 耗时 / 结果，1 秒刷新，新行高亮。路由口径：走 QW 网关的显示 `qwen-<账号>`（如 qwen-3008），`/zen/go` 直连显示 `go`、经代理显示 `go-proxy`。会话名取自 OpenCode 会话库的标题（`x-opencode-session-id`），查不到标题的显示「会话 · 尾 4 位」。页面不限宽（只适配 1920 屏），左列固定 300px |
+| 请求价格 | 按模型官网标准价（USD / 百万 token）折算人民币：**写入** = 未命中 × input、**缓存** = 命中 × cache.read、**写出** = completion × output，三者相加。价格表在 `lib/pricing.mjs`，汇率默认 6.69 且每小时自动刷新（`QW_FX_URL` / `QW_FX_TTL_MS`）。`*-free` 档位按 0 计费；未知模型或没有 token 数据的请求显示 `—`，不猜数 |
+| 模型代理 | 出口节点 / 延迟 / 累计流量 / 在途 / 路由规则，跟随 1 秒轮询刷新。另有两行用量：**今日缓存命中**（进程内按自然日累计，落盘跨重启保留）与**近 30 分钟花费**（按标价逐条算出的人民币合计 + 冷启动数）。代理只保留最近 200 条：请求密集时这 200 条不到 30 分钟，此时金额只是下限，副标题改显「近 N 分钟」（N 为实际覆盖时长），悬停还会给出按此速率折算的 30 分钟估算。代理的最后一次错误不再常驻卡片，改由右侧弹框提示，并区分「客户端主动断开」这种正常情况 |
+| OpenCode Go | 直连线路的 5 小时 / 本周 / 本月已用百分比与重置时间（5 分钟缓存） |
 
 添加账号的流程：`POST /admin/api/login/start` 拿设备授权链接 → 浏览器确认 → 控制台每 3 秒轮询 `login/poll?flowId=` → 授权完成自动入库。
 
@@ -84,25 +72,33 @@ Model    : qwenwork-advanced
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` | `4021` | 监听端口 |
-| `PANEL_PASSWORD` | `147369qAz` | 控制台初始密码（首次启动写入 `data/panel.json`，scrypt 存储） |
-| `ADMIN_TOKEN` | 随机生成 | 旧版管理令牌，脚本调用仍可用（`data/admin_token.txt`） |
+| `QW_BALANCE_REFRESH_MS` | `1800000` | 余额定时修正间隔（ms），0 关闭；单条消息不再记账 |
 | `QW_MAX_RETRIES` | `2` | 首次之外的额外尝试次数 |
 | `QW_HEADER_TIMEOUT_MS` | `45000` | 首字节超时（会真正中断底层请求） |
 | `QW_STREAM_IDLE_MS` | `60000` | 流式空闲超时 |
 | `QW_MODEL_COOLDOWN_MS` | `60000` | 上游 429 时对「该账号 × 该模型」的冷却时长（不影响同账号其它模型，也不改账号状态） |
-| `REFRESH_MS` | `600000` | 定时刷新余额间隔 |
+| `QW_QUOTA_RESERVE` | `5.05` | 上游预扣线：剩余低于此值的账号不派单（状态 `quota_low`）。上游一次请求要冻结约 5 积分，余额不够时对所有模型统一回 402 |
+| `QW_CACHE_GUARD` | `block` | 大会话缓存失效时的动作：`block` 拦截（返回 409 `cache_stale`）/ `warn` 只记日志与提示 / `off` 关闭 |
+| `QW_CACHE_GUARD_MIN_TOKENS` | `120000` | 触发门槛（粗估 token）。低于此规模即便全冷也不贵，不拦 |
+| `QW_CACHE_GUARD_WINDOW_MS` | `7200000` | 判定「同一会话连续上下文」的窗口（默认 2 小时）。超出则视为新会话，不拦 |
+| `MUSE_PROXY_BASE` | `http://127.0.0.1:8788` | 模型代理（muse-proxy）地址，面板从这里聚合状态 |
+| `QW_PANEL_PASS` | — | 局域网访问管理页/管理 API 的 HTTP Basic 密码；本机回环免验证；未设置则不启用 |
+| `OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | 读 opencode-go 凭据（credential 表，auth.json 为回退） |
+| `QW_GO_QUOTA_MS` | `300000` | OpenCode Go 额度缓存时长（失败时 60 秒） |
+| `QW_PANEL_QUOTA_MS` | `60000` | 面板自动刷新账号余额时，服务端两次真打上游的最小间隔 |
+| `MUSE_PROXY_BIN` | `~/.local/bin/muse-proxy` | 被托管的代理脚本路径 |
+| `MUSE_PROXY_ENV_FILE` | `~/.config/muse-proxy/env` | 代理的环境变量文件（启动时解析后传给子进程） |
+| `MUSE_PROXY_LOG` | `~/.local/share/muse-proxy.log` | 代理子进程输出 |
 | `QWENWORK_WASM_PATH` | 同目录 | 签名组件路径 |
 | `QWENWORK_CLIENT_VERSION` | `2.1.0` | 伪装用的客户端版本 |
 
 ## 文件边界
 
 ```
-server.mjs               HTTP / 账号池 / 重试 / 管理 API
-admin.html               控制台（单文件，无外部资源）
-panel_app2.html          控制台源码（panel_build.py 注入样式后生成 admin.html）
-lib/                     协议层（账号、签名、聊天转发、指纹、积分、面板登录）
+server.mjs               HTTP / 账号池 / 重试 / 管理 API（单页账号控制台免登录只绑 127.0.0.1）
+panel.html               管理页（单文件自带极简样式；panel_template.html 为同内容源码）
+lib/                     协议层（账号、签名、聊天转发、指纹、余额）
 data/state.json          账号与令牌（首次运行自动生成，勿提交）
-data/panel.json          控制台密码（scrypt，勿提交）
 data/logs.jsonl          调用流水
 qoder_auth_wasm_bg.wasm  签名组件（从官方包提取，勿提交）
 ```
@@ -110,13 +106,6 @@ qoder_auth_wasm_bg.wasm  签名组件（从官方包提取，勿提交）
 ## 常见问题
 
 **上游回 403 / 没有权限**：账号套餐不含该档位，换档位或换号。
-
-**每日领取报「该环境无此接口」**：说明这个账号所在的 prod 主栈（`gateway.qwenwork.cn`）没有
-`/api/v1/adapter/user/daily-credit-notice/claim` 这条路由——实测它只存在于 daily 栈
-（`daily.gateway.qwenwork.cn`），而那是另一套账号体系，prod 的 token 在那边是 `INVALID_TOKEN`。
-这时余额与钱包仍然正常读取，只是拿不到每日赠送。
-
-**每日领取报「登录已失效」**：access/refresh token 真的坏了，在控制台重新「添加账号」授权一次。
 
 **`max_tokens` 报错**：千问办公上游硬上限 32000，超过要自己夹。
 
@@ -127,9 +116,7 @@ Qwen 档位照常可用，账号状态也不会被改成 `quota_exhausted`。等
 
 **首帧慢**：这个网关没有前缀缓存，长上下文由 prefill 决定；想要快就把上下文压小或改用带缓存的通道。
 
-**忘记控制台密码**：删掉 `data/panel.json` 重启，密码回到 `PANEL_PASSWORD`（默认 `147369qAz`）。
-
-**多个账号一起跑会怎样**：按剩余积分优先挑号，失败换号，不会同时压同一个号。
+**多个账号一起跑会怎样**：手动指定的主力优先（面板点击账号名切换），否则按列表顺序第一个可用号先用，失败换号不会同时压同一个号。
 
 ## AI 一键安装
 
@@ -140,7 +127,7 @@ Qwen 档位照常可用，账号状态也不会被改成 `quota_exhausted`。等
 > 2. 下载 `https://assets.qwenwork.cn/release/latest/qwenworkcn-linux-amd64.deb`，用 `dpkg-deb -x` 解开，把 `opt/apps/QwenWorkCN/resources/qoder-auth-wasm/qoder_auth_wasm_bg.wasm` 拷到项目根目录，删掉 deb 和解包目录
 > 3. `node server.mjs`（Node ≥ 18.17），确认 `/health` 返回 `wasm:true`
 > 4. 用 PM2 常驻：`pm2 start server.mjs --name qwenwork2api && pm2 save`
-> 5. 打开 `/admin`，用默认密码 `147369qAz` 登录，改掉密码并点「添加账号」完成设备授权
+> 5. 打开 `/`（免登录只绑 127.0.0.1），点「授权登录」完成设备授权
 
 ## License
 
