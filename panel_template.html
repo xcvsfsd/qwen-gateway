@@ -506,6 +506,31 @@ async function loadAccounts(force){
     clearAlert('runtime-missing');
   }
   checkAccountAlerts(st);
+  checkDiagnosis(st);
+}
+
+// 请求异常后的余额诊断：只在服务真出问题时才有（服务端在失败路径触发一次查询）。
+// 把「到底是没额度、还是余额够但上游拒绝」直接讲清楚——这是排障最需要的那个结论。
+const DIAG_VERDICT={
+  quota_low:    {t:'余额不足', lv:'bad',  d:'查完后确认该号余额已低于预扣线，这就是请求失败的原因。'},
+  quota_dropped:{t:'余额大幅下降', lv:'warn', d:'查完后余额明显比记录的低，可能是并发请求或其它客户端在同号上消耗。'},
+  quota_ok:     {t:'余额正常', lv:'warn', d:'查完后余额充足，所以不是欠费问题——要看下方上游返回的错误。'},
+  refresh_failed:{t:'余额查询失败', lv:'bad', d:'连余额都查不到，可能是登录态失效或网络问题。'},
+};
+function checkDiagnosis(st){
+  const d=st&&st.diagnosis;
+  if(!d) return;
+  const v=DIAG_VERDICT[d.verdict]||{t:'异常已诊断',lv:'warn',d:''};
+  // 固定 key：诊断是新结论就替换旧的，不按时间堆叠。
+  // 正文含时间与余额，内容变了 alertBox 的签名就变，会自动重新提醒。
+  const k='diag';
+  const money=(x)=>x==null?'—':qfmt(x);
+  alertBox(k, `${v.t} · ${d.account}`,
+    `${v.d}<br>` +
+    `失败：<code>${esc(d.model||'')}</code> HTTP ${esc(d.status)} · ${esc((d.error||'').slice(0,120))}<br>` +
+    `余额 诊断前 <b>${money(d.before)}</b> → 诊断后 <b>${money(d.after)}</b>` +
+    (d.refreshError?`<br>查余额报错：<code>${esc(d.refreshError)}</code>`:''),
+    v.lv);
 }
 
 // 账号侧的异常：额度、限流、没有可用号。问题消失时弹框自动收起。

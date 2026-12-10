@@ -339,18 +339,64 @@ async function readWithTimeout(reader) {
   } finally { clearTimeout(timer) }
 }
 
-// 请求前补刷余额的有效期。和后台定时修正（QW_BALANCE_REFRESH_MS）是两件事：
-//   · 定时修正是空转，默认关闭；
-//   · 这里只在真要用这个号发请求时才刷，是选号必需的判断（不刷可能选到没额度的号直接 402）。
-// 有效期默认 1 小时：既不让额度判断太陈旧，也不会每个请求都打一次上游。
-const QUOTA_STALE_MS = Math.max(0, Number(process.env.QW_QUOTA_STALE_MS || 60 * 60 * 1000))
+// 服务异常时诊断：请求失败（尤其是 402/403/额度类）说明我们对这个号的余额认知
+// 可能已经过期，这时才去上游查一次真实余额，把结论记下来给面板看。
+//
+// 为什么放在失败后而不是请求前：请求前补刷是「每轮都赌一次准确度」，空转多；
+// 失败后补刷只在真出问题时发生，既能查清原因，又不制造无谓的探测。
+const DIAG_COOLDOWN_MS = Math.max(0, Number(process.env.QW_DIAG_COOLDOWN_MS || 60 * 1000))
+const diagAt = new Map()   // accId -> 上次诊断时间，避免一个号连续失败时反复查
+let lastDiagnosis = null   // 面板据此提示「上次异常的原因」
 
-// 单次尝试：拿到响应就转发；开始写字节后置标，供上层判断能否重试
-// 余额不再逐条刷新（上游计费口径不可信）：只在余额过期时补刷一次。
-async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started) {
-  if (QUOTA_STALE_MS > 0 && (!acc.quota || Date.now() - (acc.lastRefresh ?? 0) > QUOTA_STALE_MS)) {
-    await refreshAccount(acc).catch(() => {})
+// 哪些错误值得花一次上游请求去确认余额
+function worthDiagnosing(status, message) {
+  if (status === 402 || status === 403) return true
+  return /额度|积分|余额|quota|balance|insufficient|exceed/i.test(String(message || ''))
+}
+
+async function diagnoseOnFailure(acc, status, message, model) {
+  if (!acc || !worthDiagnosing(status, message)) return null
+  const now = Date.now()
+  if (now - (diagAt.get(acc.id) || 0) < DIAG_COOLDOWN_MS) return null
+  diagAt.set(acc.id, now)
+  const before = acc.quota?.remaining ?? null
+  let after = null, err = null
+  try {
+    await refreshAccount(acc, { force: true })
+    after = acc.quota?.remaining ?? null
+  } catch (e) {
+    err = redact(e.message || String(e))
   }
+  const diag = {
+    at: new Date().toISOString(),
+    account: acc.name || acc.email || acc.id,
+    model,
+    status,
+    error: String(message || '').slice(0, 200),
+    before, after, refreshError: err,
+    // 结论文案：让人一眼知道「是没额度了」还是「余额够但上游拒绝」
+    verdict: err ? 'refresh_failed'
+      : (after != null && after < QUOTA_RESERVE) ? 'quota_low'
+      : (after != null && before != null && after < before - 0.5) ? 'quota_dropped'
+      : 'quota_ok',
+  }
+  lastDiagnosis = diag
+  log({ type: 'diagnose', ...diag })
+  // 余额确实低于预扣线：立刻把状态标对，后续选号会跳过它
+  if (diag.verdict === 'quota_low' && acc.status !== 'quota_exhausted') {
+    acc.status = 'quota_low'
+    saveState()
+  }
+  return diag
+}
+
+// 单次尝试：拿到响应就转发；开始写字节后置标，供上层判断能否重试。
+//
+// 请求前**不再补刷余额**：选号用的是 state.json 里现有的额度（可能陈旧），
+// 旧了就旧了——宁可偶尔选到一个没额度的号、由上游 402 拒绝，也不为了「选号更准」
+// 在每轮请求前多打一次上游。风控风险优先于这点准确度。
+// 真正需要查余额的场景是「服务异常」，那由 handleChat 的失败分支触发（见 diagnoseOnFailure）。
+async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started) {
   const upstream = await upstreamWithTimeout(body, acc, rt)
   const headers = Object.fromEntries(upstream.headers.entries())
   headers['X-Gateway-Account'] = acc.name || acc.email || acc.uid
@@ -467,6 +513,9 @@ async function handleChat(req, res, key) {
         modelCooldowns.note(acc.id, upstreamModel)
         log({ type: 'model_cooldown', key: key.name, account: acc.email || acc.uid, model: publicModel, upstream: upstreamModel, ms: MODEL_COOLDOWN_MS, error: e.message })
       }
+      // 异常时去查一次真实余额，把「到底是没额度还是别的原因」弄明白。
+      // 只在失败路径触发，且每号每分钟最多一次（DIAG_COOLDOWN_MS）。
+      await diagnoseOnFailure(acc, e.status, e.message, publicModel)
       await sleep(Math.min(2000, 500 * (attempt + 1)))
     }
   }
@@ -944,6 +993,8 @@ const server = http.createServer(async (req, res) => {
             ? (state.accounts.find(a => a.id === state.primaryId)?.status ?? null)
             : null,
           runtime: { ok: rt.ok, error: rt.error, version: rt.version, releaseVersion: rt.releaseVersion, sha256: rt.sha256, bytes: rt.bytes, wasmPath: rt.wasmPath },
+          // 上次请求异常时的余额诊断（只在失败后触发，不是轮询）。没有就是 null。
+          diagnosis: lastDiagnosis,
           // 主力号始终排第一位（面板按这个顺序渲染，避免手动切换后看起来“又切回去了”）
           accounts: [...state.accounts].sort((a, b) =>
             (a.id === (primary?.id) ? -1 : 0) - (b.id === (primary?.id) ? -1 : 0)
