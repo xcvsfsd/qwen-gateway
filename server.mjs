@@ -339,11 +339,16 @@ async function readWithTimeout(reader) {
   } finally { clearTimeout(timer) }
 }
 
+// 请求前补刷余额的有效期。和后台定时修正（QW_BALANCE_REFRESH_MS）是两件事：
+//   · 定时修正是空转，默认关闭；
+//   · 这里只在真要用这个号发请求时才刷，是选号必需的判断（不刷可能选到没额度的号直接 402）。
+// 有效期默认 1 小时：既不让额度判断太陈旧，也不会每个请求都打一次上游。
+const QUOTA_STALE_MS = Math.max(0, Number(process.env.QW_QUOTA_STALE_MS || 60 * 60 * 1000))
+
 // 单次尝试：拿到响应就转发；开始写字节后置标，供上层判断能否重试
-// 余额不再逐条刷新（上游计费口径不可信）：只按 BALANCE_REFRESH_MS 定时修正，
-// 请求前仅在余额超过该间隔未更新时才补刷一次，用于选号判断额度是否耗尽。
+// 余额不再逐条刷新（上游计费口径不可信）：只在余额过期时补刷一次。
 async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started) {
-  if (!acc.quota || Date.now() - (acc.lastRefresh ?? 0) > BALANCE_REFRESH_MS) {
+  if (QUOTA_STALE_MS > 0 && (!acc.quota || Date.now() - (acc.lastRefresh ?? 0) > QUOTA_STALE_MS)) {
     await refreshAccount(acc).catch(() => {})
   }
   const upstream = await upstreamWithTimeout(body, acc, rt)
@@ -923,9 +928,9 @@ const server = http.createServer(async (req, res) => {
       const action = p.slice('/admin/api/'.length)
 
       if (action === 'state' && req.method === 'GET') {
-        // 面板开着就顺手把余额刷一遍：不等待（上游慢不能拖住 state），
-        // 服务端节流，多开标签也只打一次上游。下一次轮询就能看到新数。
-        touchQuota().catch(() => {})
+        // 余额不再随面板轮询自动刷新（避免被上游风控当成高频探测）。
+        // 只有面板显式带 refresh=1（点「刷新余额」按钮）才碰上游。
+        if (url.searchParams.get('refresh') === '1') touchQuota().catch(() => {})
         const rt = runtimeInfo()
         // 主力号 = 手动指定优先否则列表顺序第一个可用
         const primary = effectivePrimary()
@@ -1074,7 +1079,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'go' && req.method === 'GET') {
-        return json(res, 200, await goQuota(url.searchParams.get('force') === '1'))
+        // 只有显式 force=1（点「刷新」按钮）才真的打上游；
+        // 否则返回上一次缓存，没有缓存就直接说「还没拉过」，不去偷偷拉。
+        const force = url.searchParams.get('force') === '1'
+        if (!force && !goQuotaCache.data) {
+          return json(res, 200, { ok: false, stale: true, error: '还没拉取过，点「刷新」获取' })
+        }
+        return json(res, 200, await goQuota(force))
       }
 
       if (action === 'proxy' && req.method === 'GET') {
@@ -1267,14 +1278,18 @@ saveState()
 
 setTimeout(() => { syncCatalogFromUpstream().catch(() => null) }, 45 * 1000).unref()
 
-// 余额低频修正：默认 30 分钟一把（QW_BALANCE_REFRESH_MS=0 关闭）
-const BALANCE_REFRESH_MS = Math.max(0, Number(process.env.QW_BALANCE_REFRESH_MS || 30 * 60 * 1000))
+// 余额定时修正：**默认关闭**。
+// 原因：这是进程自己空转去打上游，跟用户有没有操作无关，最容易被风控盯上。
+// 需要恢复自动修正就显式设 QW_BALANCE_REFRESH_MS=1800000 之类（毫秒），
+// 设 0 或不设都不跑。面板上的手动「刷新余额」随时可用。
+const BALANCE_REFRESH_MS = Math.max(0, Number(process.env.QW_BALANCE_REFRESH_MS || 0))
 if (BALANCE_REFRESH_MS > 0) {
   setInterval(async () => {
     for (const acc of state.accounts) {
       try { await refreshAccount(acc) } catch (e) { log({ type: 'refresh_error', account: acc.email || acc.uid, error: redact(e.message) }) }
     }
   }, BALANCE_REFRESH_MS).unref()
+  log({ type: 'balance_autorefresh', ms: BALANCE_REFRESH_MS })
 }
 
 

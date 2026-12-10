@@ -14,6 +14,9 @@ button:hover{border-color:#6b6250}
 button.pri{background:#b3542e;border-color:#b3542e;color:#fff}
 button.dan{color:#e08a80}
 button.sm{padding:2px 9px;font-size:12px}
+/* 区头右侧的小刷新按钮：贴标题右边，不抢视线 */
+button.fr{float:right;margin-top:-1px;padding:1px 8px;font-size:11.5px;background:#2a2721;border-color:#3d392f;color:#b7ae9c;font-weight:400}
+button.fr:hover{border-color:#6b6250;color:#e6e1d5}
 button:disabled{opacity:.5;cursor:wait}
 .cols{display:grid;grid-template-columns:300px minmax(0,1fr);gap:8px;align-items:stretch;flex:1 1 auto;min-height:0}
 .col{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden}
@@ -165,7 +168,8 @@ td.dim{color:#6f6a5e}
 <div class="cols">
   <div class="col">
   <div class="sec" id="sec-accounts">
-    <h2>账号</h2><div class="d"><span id="accSum">共 0 个账号</span><span id="modeHint"></span></div>
+    <h2>账号 <button class="sm fr" id="accRefresh" onclick="manualRefresh('acc',this)" title="向千问办公查一次余额。为避免风控，不自动刷新">刷新余额</button></h2>
+    <div class="d"><span id="accSum">共 0 个账号</span><span id="modeHint"></span><span class="mut" id="accAge"></span></div>
     <div id="accUse" class="accuse"></div>
     <div id="accList"><div class="empty">加载中…</div></div>
     <div class="ops" style="margin-top:2px">
@@ -173,7 +177,7 @@ td.dim{color:#6f6a5e}
     </div>
   </div>
   <div class="sec" id="sec-go">
-    <h2>OpenCode Go <span class="tag" id="goBadge">…</span></h2>
+    <h2>OpenCode Go <span class="tag" id="goBadge">…</span> <button class="sm fr" id="goRefresh" onclick="manualRefresh('go',this)" title="向 opencode.ai 查一次订阅额度。为避免风控，不自动刷新">刷新</button></h2>
     <div id="goRows"><div class="empty">加载中…</div></div>
   </div>
   <div class="sec" id="sec-proxy">
@@ -393,6 +397,62 @@ function dropAlert(key){
 function syncAlerts(prefix, want){
   for(const k of [...ALERTS.keys()]) if(k.startsWith(prefix)&&!want.has(k)) dropAlert(k);
 }
+// 手动刷新：这是唯一会打上游的入口（余额 / Go 额度）。
+// 按钮期间禁用并显示进度，成功/失败都给反馈，避免重复连点。
+const MANUAL_AT={acc:0, go:0};
+let LAST_STATE=null;
+let REFRESHING=false;
+async function manualRefresh(which, btn){
+  // 防重入：余额要轮询等待，连点会并发打上游
+  if(REFRESHING) return;
+  REFRESHING=true;
+  const label=btn.textContent;
+  btn.disabled=true; btn.textContent='刷新中…';
+  try{
+    if(which==='acc'){
+      // 服务端对余额是「触发刷新后立即返回」，不等上游（避免慢请求拖住面板）。
+      // 所以要再轮询几次，等 lastRefresh 真的变新再算完成，否则按钮会显得没反应。
+      const before=Date.now();
+      await loadAccounts(true);
+      for(let i=0;i<12;i++){
+        await new Promise(r=>setTimeout(r,1200));
+        await loadAccounts(false);                 // 不带 refresh：只读当前状态，不再打上游
+        const st=LAST_STATE;
+        const newest=st?Math.max(0,...(st.accounts||[]).map(a=>Number(a.lastRefresh)||0)):0;
+        if(newest>before-2000) break;              // 已经刷新过一轮了
+      }
+    }else{
+      await loadGo(true);                          // Go 额度是同步返回的，不用等
+    }
+    MANUAL_AT[which]=Date.now();
+    clearAlert('op-refresh');
+    toast(which==='acc'?'余额已刷新':'Go 额度已刷新');
+  }catch(e){
+    opFailed('op-refresh',which==='acc'?'刷新余额失败':'刷新 Go 额度失败',e);
+  }finally{
+    REFRESHING=false;
+    btn.disabled=false; btn.textContent=label;
+    renderRefreshAge();
+  }
+}
+// 显示「上次刷新 N 分钟前」：既然不自动刷，就得让人知道数有多旧
+function renderRefreshAge(){
+  const a=MANUAL_AT.acc, g=MANUAL_AT.go;
+  $('#accAge').textContent=a?` · ${ago(a)}刷新`:' · 未手动刷新';
+  // Go 的时间挂在徽章旁边更贴切，用一个独立小字
+  const badge=$('#goBadge');
+  if(badge){
+    let tip=badge.parentElement.querySelector('.go-age');
+    if(!tip){
+      tip=document.createElement('span');
+      tip.className='mut go-age'; tip.style.fontSize='11.5px'; tip.style.marginLeft='4px';
+      badge.parentElement.appendChild(tip);
+    }
+    tip.textContent=g?`${ago(g)}刷新`:'未手动刷新';
+    tip.title='不自动刷新：为避免被上游风控当成高频探测，只在点「刷新」时查询';
+  }
+}
+
 // 三块并行加载，互不阻塞：某一块失败只影响它自己，不影响其他模块出数。
 // 每块各自上报失败（统一的弹框逻辑在 poll 里），不用一个 catch 吞掉。
 async function loadAll(){
@@ -400,8 +460,11 @@ async function loadAll(){
 }
 let ACC_SIG='';
 let USE_SIG='';
-async function loadAccounts(){
-  const st=await api('state');
+async function loadAccounts(force){
+  // force=true 只在用户点「刷新余额」时传：服务端见到 refresh=1 才会打上游。
+  // 普通加载（页面初次渲染）不带，避免开页面就产生一次上游请求。
+  const st=await api('state'+(force?'?refresh=1':''));
+  LAST_STATE=st;                       // 供 manualRefresh 判断刷新是否真的完成
   const accs=st.accounts||[];
   // 颜色固定：已分配的不动，新账号在空闲色里按名字顺序取一个；
   // 这样主力换位、列表重排都不会让账号变色，也不会两个号撞色。
@@ -791,8 +854,9 @@ function renderRequests(p){
 }
 
 let GO_SIG='';
-async function loadGo(){
-  const g=await api('go');
+async function loadGo(force){
+  // 同理：只有点「刷新」才 force=1 真打上游，否则用服务端缓存。
+  const g=await api('go'+(force?'?force=1':''));
   const sig=JSON.stringify(g);
   if(sig!==GO_SIG){
     GO_SIG=sig;
@@ -847,6 +911,7 @@ function checkGoAlerts(g){
   }
 }
 loadAll();
+renderRefreshAge();
 // 所有模块都自动刷新（不再需要点页面刷新）
 // 刷新失败说明面板本身拿不到数据：常驻弹框，恢复了才消失
 function reportFail(e){
@@ -861,10 +926,11 @@ function poll(fn){
     clearAlert('poll-fail');
   }).catch(reportFail)
 }
-setInterval(()=>poll(loadProxy),1000);      // 最近请求 + 代理状态
-setInterval(()=>poll(loadAccounts),20000);  // 账号余额（服务端节流，默认 60 秒才真打一次上游）
-setInterval(()=>poll(loadGo),30000);        // OpenCode Go 额度（网关侧 5 分钟缓存）
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll(loadProxy);poll(loadAccounts);poll(loadGo)}});
+// 只有「最近请求 / 代理状态」自动刷新——它们读的是本地内存，不打上游。
+setInterval(()=>poll(loadProxy),1000);
+// 账号余额与 OpenCode Go 额度**不自动刷新**：这两项每次都要真打上游，
+// 页面开着就定时拉会被风控当成高频探测。改为手动点按钮（见各卡片顶部的「刷新」）。
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll(loadProxy)}});
 </script>
 </body>
 </html>
