@@ -34,6 +34,8 @@ button:disabled{opacity:.5;cursor:wait}
 .acct .nm:hover{color:#e8a87c}
 .acct .row{display:flex;justify-content:space-between;align-items:baseline;margin-top:3px}
 .acct .big{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
+/* 积分后面跟的换算金额，小一号、偏冷色，不抢积分的视觉重心 */
+.acct .cnyof{color:#8fb4d8;font-size:11.5px;margin-left:5px;font-variant-numeric:tabular-nums}
 .acct .mut{color:#9a9484;font-size:12px}
 .acct .sub{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px}
 .acct .ops{display:flex;gap:6px;margin-top:0;flex:none}
@@ -133,16 +135,20 @@ td.dim{color:#6f6a5e}
 .card th.c,.card td.c{text-align:center}
 /* 卡片内列宽（时间/路由/模型/token/缓存/价格/首字/耗时/结果）*/
 /* 卡片里空间紧：时间只留时:分，结果用圆点，把宽度让给模型名 */
-.card col.c-time{width:13%}
-.card col.c-route{width:13%}
-.card col.c-model{width:25%}
-.card col.c-tok{width:11%}
-.card col.c-cache{width:11%}
+.card col.c-time{width:11%}
+.card col.c-route{width:12%}
+.card col.c-model{width:22%}
+.card col.c-tok{width:10%}
+.card col.c-cache{width:10%}
 .card col.c-price{width:13%}
-.card col.c-ttft{width:11%}
-.card col.c-dur{width:10%}
-.card col.c-ok{width:4%}
+.card col.c-credit{width:12%}
+.card col.c-ttft{width:9%}
+.card col.c-dur{width:8%}
+.card col.c-ok{width:3%}
 .card td.status{font-size:13px;line-height:1;padding:2px 0}
+/* 实扣分：走 QW 的才有，用偏冷的色和人民币区分开 */
+.credit{font-variant-numeric:tabular-nums;color:#8fb4d8;font-size:11px}
+.credit.dim{color:#5f6b78}
 .dot-ok{color:#6fca8f}
 .dot-warn{color:#e6c07b}
 .dot-bad{color:#e08a80}
@@ -496,7 +502,7 @@ async function loadAccounts(force){
   $('#modeHint').className=(mStat&&mStat!=='ok')?'warn':'';
   const html=accs.length?accs.map(a=>{const isP=a.id===primaryId;const dead=a.status==='quota_exhausted'||a.status==='quota_low';return `<div class="acct${isP?' primary':''}${dead?' dead':''}">
     <div class="nm" title="点击切换主力" onclick="setPrimary(\'${a.id}\',${isP})"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${accColor(a.email)};margin-right:6px"></span><span style="color:${accColor(a.email)}">${esc(shortName(a))}</span> ${isP?'<span class="tag ok">使用中</span>':''}${a.status==='quota_low'?`<span class="tag warn" title="剩余低于上游预扣线（约 5 积分）：请求进行中要冻 5 积分，余额不够就会被直接拒（402），这个号暂时不派单">需补额</span>`:a.status==='quota_exhausted'?`<span class="tag bad">额度用尽</span>`:''}${(COOL[a.name]||[]).map(c=>`<span class="tag warn" title="${esc(c.model)} 被上游限流，${c.waitSec} 秒后恢复，这段时间该模型会跳过这个号">限流 ${c.waitSec}s</span>`).join('')}</div>
-    <div class="row"><span class="mut">剩余 <span class="big">${qfmt(a.quota?.remaining??0)}</span>${a.quota?.frozen>0?`<span class="mut" title="上游请求进行中预扣的冻结额度，结算后自动退回">（冻结 ${qfmt(a.quota.frozen)}）</span>`:''}</span><span class="mut">今日已用 <b style="color:#cfc7b5">${qfmt(a.quota?.used??0)}</b></span></div>
+    <div class="row"><span class="mut">剩余 <span class="big">${qfmt(a.quota?.remaining??0)}</span>${a.quotaCny?.remaining!=null?`<span class="cnyof" title="按套餐折算：${a.plan||'个人基础版'} ${a.creditCnyPerUnit} 元/积分">≈¥${cnyFmt(a.quotaCny.remaining)}</span>`:''}${a.quota?.frozen>0?`<span class="mut" title="上游请求进行中预扣的冻结额度，结算后自动退回">（冻结 ${qfmt(a.quota.frozen)}）</span>`:''}</span><span class="mut">今日已用 <b style="color:#cfc7b5">${qfmt(a.quota?.used??0)}</b>${a.quotaCny?.used!=null?`<span class="cnyof">≈¥${cnyFmt(a.quotaCny.used)}</span>`:''}</span></div>
     <div class="sub" title="UID ${esc(a.uid||'')}"><span class="mut">${esc(a.plan||'千问办公')} · ${a.status==='ok'?'正常':a.status==='quota_low'?'低于预扣线':a.status==='quota_exhausted'?'额度用尽':esc(a.status)} · ${ago(a.lastRefresh)}刷新</span><span class="ops">
       <button class="sm" onclick="accAct('account/refresh','${a.id}',this)">刷新</button>
       <button class="sm" onclick="accAct('account/fingerprint','${a.id}',this)">换指纹</button>
@@ -707,6 +713,20 @@ function routeLabel(r){
   if(path.startsWith('/step')) return {text:'step',kind:'go'};
   return {text:route||'direct',kind:'go'};
 }
+// QW 积分换算：官方定价 $1 = 100 积分，即 1 积分 = $0.01。
+// 折算成人民币用同一个汇率，和价格列同源。
+// 注意这是**额度价值**，不是 token 的市场价——两者差 3~4 倍（实测），
+// 所以两列并存、各自标注口径，不要试图让它们相等。
+const CREDIT_USD=0.01;
+// 这条请求走 QW 吗？只有走 QW 的才扣积分，直连 opencode 的不扣。
+const isQwRoute=r=>{const k=routeLabel(r).kind;return k==='qw';};
+// 按 token 估算实扣积分：QW 不返回单条扣分，只能用「官网价 / 单位积分价值」折算。
+// 也就是说这一列是**推算值**，不是上游账单，tooltip 里要讲清。
+function creditOf(r,fx){
+  if(!isQwRoute(r)||r.cny==null)return null;
+  const usd=r.cny/fx;                 // 官网价折回美元
+  return usd/CREDIT_USD;              // 折成积分
+}
 const cnyFmt=v=>{
   if(v==null||v==='')return null;          // 没有 token 数据/未知模型：显示「—」，不是 ¥0
   const n=Number(v);
@@ -726,6 +746,19 @@ function priceCell(r){
   const tip=`${r.usd!=null?`≈ $${r.usd.toFixed(6)} · `:''}未命中 ${miss??'—'} / 输入 ${p??'—'} · 汇率 ${FX}`;
   return `<span class="cny${cold?' cold':''}" title="${esc(tip)}">¥${t}</span>`;
 }
+// 实扣列：只有走 QW 的请求才扣积分；直连 opencode 显示「—」。
+// 数值是按「官网价 ÷ 1积分价值」推算的，不是上游单条账单（QW 只回 token 不回扣分），
+// tooltip 必须讲清这一点，否则会被当成精确账单。
+function creditCell(r){
+  if(!isQwRoute(r))return '<span class="mut" title="直连 opencode，不扣 QW 积分">—</span>';
+  const c=creditOf(r,FX);
+  if(c==null)return '<span class="mut">—</span>';
+  const t=c>=1?c.toFixed(1):c.toFixed(2);
+  const tip=`按官网价折算约 ${c.toFixed(3)} 积分（1 积分 = \$${CREDIT_USD}）。\n` +
+    `QW 上游只返回 token 数、不返回单条扣分，这个数是推算值。`;
+  return `<span class="credit" title="${esc(tip)}">${t}</span>`;
+}
+
 // 会话名：优先标题；查不到标题就退回「会话 · 尾 4 位」，不显示整串 ses_xxx。
 // 有些客户端只发 hash 形式的会话头（不在会话库里），这类必然查不到标题。
 const sessName=(grp)=>{
@@ -888,6 +921,7 @@ function renderRequests(p){
         <td class="r mut" title="${tokenTip(r)}">${tokFmt(r.promptTokens)}</td>
         <td class="r">${cacheCell(r)}</td>
         <td class="r">${priceCell(r)}</td>
+        <td class="r">${creditCell(r)}</td>
         <td class="r mut" title="首字节 ${fmt(r.firstMs??0)} ms">${ttft}</td>
         <td class="r mut">${durFmt(r.ms)}</td>
         <td class="c status" title="${r.outcome==='ok'?'成功':r.outcome==='warn'?'中断':'失败'}">${r.outcome==='ok'?'<span class="dot-ok">●</span>':r.outcome==='warn'?'<span class="dot-warn">●</span>':'<span class="dot-bad">●</span>'}</td></tr>`}).join('');
@@ -901,8 +935,8 @@ function renderRequests(p){
           <span title="该会话落在最近 30 分钟的 ${w30.length} 条请求合计${wCold?` · 其中冷启动 ${wCold} 条`:''}。代理只保留最近 200 条记录，请求很密时更早的已看不到，这个金额是下限">近30分 <b style="color:#e6c07b">${w30.length?'¥'+cnyFmt(wCny):'—'}</b></span>
         </div>
       </div>
-      <table><colgroup><col class="c-time"><col class="c-route"><col class="c-model"><col class="c-tok"><col class="c-cache"><col class="c-price"><col class="c-ttft"><col class="c-dur"><col class="c-ok"></colgroup>
-        <thead><tr><th class="l">时间</th><th class="l">路由</th><th class="l">模型</th><th class="r">token</th><th class="r">缓存</th><th class="r">价格</th><th class="r">首字</th><th class="r">耗时</th><th class="c" title="请求结果">态</th></tr></thead>
+      <table><colgroup><col class="c-time"><col class="c-route"><col class="c-model"><col class="c-tok"><col class="c-cache"><col class="c-price"><col class="c-credit"><col class="c-ttft"><col class="c-dur"><col class="c-ok"></colgroup>
+        <thead><tr><th class="l">时间</th><th class="l">路由</th><th class="l">模型</th><th class="r">token</th><th class="r">缓存</th><th class="r">价格</th><th class="r" title="这条请求大约扣了多少 QW 积分（走 QW 路由才有）">实扣</th><th class="r">首字</th><th class="r">耗时</th><th class="c" title="请求结果">态</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
     </div>`);

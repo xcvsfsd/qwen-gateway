@@ -20,7 +20,7 @@ import { ProviderError, errorResponse, redact } from './lib/errors.mjs'
 import {
   createModelCooldowns, pickAccount as pickAccountFor, finalError,
 } from './lib/cooldown.mjs'
-import { costOf, priceOf, sessionCost, windowCost, DEFAULT_FX, FX_URL, FX_TTL_MS } from './lib/pricing.mjs'
+import { costOf, priceOf, sessionCost, windowCost, DEFAULT_FX, FX_URL, FX_TTL_MS, creditCnyOf } from './lib/pricing.mjs'
 import { judgeCache, rememberFingerprint, prefixFingerprint, roughTokens } from './lib/cache-guard.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
@@ -120,9 +120,22 @@ async function readBody(req, limit = 32 * 1024 * 1024) {
   if (!raw) return {}
   try { return JSON.parse(raw) } catch { throw new ProviderError('请求体不是有效 JSON', 400) }
 }
+// 积分 → 人民币：按套餐把「月费 ÷ 当月积分」折出来。
+// 积分不是 token 计价的（按任务复杂度扣），只能用买它的价格折算，
+// 这样账号卡上的钱和会话卡上的钱才是同一个口径。
+const creditCny = a => creditCnyOf(a?.plan)
+const creditsToCny = (a, v) => (v == null ? null : Math.round(Number(v) * creditCny(a) * 1e4) / 1e4)
+
 const publicAccount = a => ({
   id: a.id, email: a.email, name: a.name, uid: a.uid, plan: a.plan,
   organizationId: a.organizationId, status: a.status, quota: a.quota ?? null,
+  // 换算后的金额，面板直接显示，避免前端再算一遍导致口径漂移
+  creditCnyPerUnit: creditCny(a),
+  quotaCny: a.quota ? {
+    remaining: creditsToCny(a, a.quota.remaining),
+    used: creditsToCny(a, a.quota.used),
+    total: creditsToCny(a, a.quota.total),
+  } : null,
   createdAt: a.createdAt, lastRefresh: a.lastRefresh, accessExpires: a.accessExpires,
   refreshExpires: a.refreshExpires, hasRefresh: !!a.refresh,
   balance: a.balance ?? null, wallets: a.wallets ?? null,
@@ -908,7 +921,10 @@ async function proxyInfo() {
         qwGateway: h.go?.qw_gateway || '',
       },
       recent: (h.requests?.recent || []).slice(0, 200).map(r => {
-        const cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx)
+        // 走 QW 网关的按人民币直计，直连的按美元标价 × 汇率。
+        // 两者价目表完全不同，混用会差好几倍（QW 实际跑 qwen3.8-flash 的人民币价）。
+        const isQw = r.route === 'go-qwenwork' || r.route === 'step-qwenwork'
+        const cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx, { qw: isQw })
         return {
           sid: r.sid, at: r.at, atMs: Number(r.at_ms) || Date.parse(String(r.at || '').replace(' ', 'T')) || 0, path: r.path || '', model: r.model || '', clientModel: r.client_model || r.model || '',
           account: r.account || '', route: r.route || '', outcome: r.outcome || '',

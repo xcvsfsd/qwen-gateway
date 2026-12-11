@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { priceOf, costOf, sessionCost, windowCost, DEFAULT_FX } from '../lib/pricing.mjs'
+import { priceOf, costOf, sessionCost, windowCost, creditCnyOf, DEFAULT_FX, DEFAULT_CREDIT_CNY } from '../lib/pricing.mjs'
 
 test('价格：已知模型取到官方标价，未知返回 null', () => {
   const p = priceOf('deepseek-flash')
@@ -55,19 +55,29 @@ test('成本：汇率按倍数直接作用在人民币上', () => {
   assert.equal(Number((b.cny / a.cny).toFixed(6)), Number(DEFAULT_FX.toFixed(6)))
 })
 
-test('会话累计：把全部记录按模型汇总后计价，写入费单列', () => {
-  // 模拟一个会话里跑过两种模型：DeepSeek（无 write 价）+ qwen3.8-flash（write 0.2）
+test('会话累计：QW 模型按人民币价、直连模型按美元价×汇率，两条账各算各的', () => {
   const byModel = {
     'deepseek-v4.1-flash': { miss: 1000000, hit: 10000000, out: 50000, write: 0 },
-    'qwen3.8-flash': { miss: 0, hit: 1000000, out: 20000, write: 300000 },
+    'qwen3.8-flash': { miss: 1000000, hit: 10000000, out: 100000, write: 0 },
   }
   const r = sessionCost(byModel, 1)
-  // deepseek: 1M×0.15 + 10M×0.003 + 50K×0.6 = 0.15+0.03+0.03 = 0.21
-  // qwen:     1M×0.016 + 20K×0.47 + 300K×0.2 = 0.016+0.0094+0.06 = 0.0854
-  assert.equal(Number(r.cny.toFixed(8)), Number((0.21 + 0.0854).toFixed(8)))
+  // 直连 deepseek（美元价）: 1M×0.15 + 10M×0.003 + 50K×0.6 = 0.15+0.03+0.03 = 0.21 → ×1 = 0.21
+  // QW qwen3.8-flash（人民币价，不用汇率）: 1M×0.8 + 10M×0.1 + 100K×2.7 = 0.8+1+0.27 = 2.07
+  assert.equal(Number(r.cny.toFixed(8)), Number((0.21 + 2.07).toFixed(8)))
   assert.equal(r.priced, 2)
   assert.equal(r.unpriced, 0)
-  assert.deepEqual(r.parts.map(p => p.model).sort(), ['deepseek-v4.1-flash', 'qwen3.8-flash'])
+  // QW 那个应该带 qw 标记，价格来源不同便于排查
+  assert.equal(r.parts.find(p => p.model === 'qwen3.8-flash').qw, true)
+  assert.equal(r.parts.find(p => p.model === 'deepseek-v4.1-flash').qw, undefined)
+})
+
+test('积分换算：按套餐把积分折成人民币，认不出的套餐用默认价', () => {
+  assert.equal(creditCnyOf('个人基础版'), 0.049)
+  assert.equal(creditCnyOf('企业标准版'), 0.099)
+  assert.equal(creditCnyOf('积分包'), 0.10)
+  // 未知套餐回落默认，不能返回 undefined 让面板算成 NaN
+  assert.equal(creditCnyOf('不存在的套餐'), DEFAULT_CREDIT_CNY)
+  assert.equal(creditCnyOf(null), DEFAULT_CREDIT_CNY)
 })
 
 test('会话累计：未定价的模型不静默算成 0，要能被发现', () => {
