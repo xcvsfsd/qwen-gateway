@@ -592,7 +592,11 @@ async function accAct(action,id,btn){
 }
 async function delAcc(id){if(!confirm('确定从池里删除这个账号？'))return;await api('account/delete',{id});loadAccounts()}
 function addAccount(){
-  const box=$('#addBox');box.style.display='';box.innerHTML='正在生成授权链接…';
+  const box=$('#addBox');
+  // 注意：不能写 display=''。空字符串只是清掉内联样式，CSS 里的
+  // #addBox{display:none} 会重新生效，盒子仍然不可见（之前就是这样「点了没反应」）。
+  box.style.display='block';
+  box.innerHTML='正在生成授权链接…';
   (async()=>{
     try{
       const r=await api('login/start',{});
@@ -607,7 +611,12 @@ function addAccount(){
         try{const p=await api('login/poll?flowId='+r.flowId);if(p.status==='ok'){clearInterval(timer);toast('账号已添加');box.style.display='none';loadAccounts()}}
         catch(e){clearInterval(timer);$('#pollMsg').textContent=e.message}
       },3000);
-    }catch(e){box.innerHTML='失败：'+esc(e.message)}
+    }catch(e){
+      // 失败也要让盒子可见：可能是在上一次成功后被隐藏过
+      box.style.display='block';
+      box.innerHTML='生成授权链接失败：'+esc(e.message)+
+        '<div class="mut" style="margin-top:4px">若是登录态失效，先点「刷新余额」看是否报错；仍不行查看网关日志。</div>';
+    }
   })();
 }
 const resetStr=ts=>{const d=new Date(ts),n=new Date();const t=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');return d.toDateString()===n.toDateString()?t:(String(d.getMonth()+1).padStart(2,'0')+'/'+String(d.getDate()).padStart(2,'0')+' '+t)};
