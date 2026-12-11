@@ -576,8 +576,38 @@ function lookupSessionTotals(ids) {
       if (!m) { m = {}; acc.set(r.session_id, m) }
       m[r.model] = { miss: r.miss || 0, hit: r.hit || 0, out: r.out || 0, write: r.cw || 0 }
     }
+    // 「今天」口径：同一批会话，只统计今天 00:00 之后落库的记录。
+    // 用库里的 time_created（毫秒），按本机时区算当天起点，和面板上的日期一致。
+    const dayStart = new Date()
+    dayStart.setHours(0, 0, 0, 0)
+    const dayRows = db.prepare(`
+      select session_id,
+             json_extract(data,'$.model.id') as model,
+             sum(coalesce(json_extract(data,'$.tokens.input'),0)) as miss,
+             sum(coalesce(json_extract(data,'$.tokens.cache.read'),0)) as hit,
+             sum(coalesce(json_extract(data,'$.tokens.cache.write'),0)) as cw,
+             sum(coalesce(json_extract(data,'$.tokens.output'),0)
+                 + coalesce(json_extract(data,'$.tokens.reasoning'),0)) as out
+      from session_message
+      where type in ('assistant','compaction') and time_created >= ?
+        and session_id in (${ph})
+      group by session_id, model
+    `).all(dayStart.getTime(), ...want)
+    const dayAcc = new Map()
+    for (const r of dayRows) {
+      if (!r.model) continue
+      let m = dayAcc.get(r.session_id)
+      if (!m) { m = {}; dayAcc.set(r.session_id, m) }
+      m[r.model] = { miss: r.miss || 0, hit: r.hit || 0, out: r.out || 0, write: r.cw || 0 }
+    }
     const now = Date.now()
-    for (const id of want) sessionTotals.set(id, { at: now, byModel: acc.get(id) || {} })
+    for (const id of want) {
+      sessionTotals.set(id, {
+        at: now,
+        byModel: acc.get(id) || {},
+        dayByModel: dayAcc.get(id) || {},
+      })
+    }
   } catch {
     // 库忙/不存在：这一轮先不给总价，面板显示「—」，下一轮再试
   } finally {
@@ -909,11 +939,17 @@ async function proxyInfo() {
         const t = sessionTotals.get(id)
         const has = !!t && Object.keys(t.byModel || {}).length > 0
         const cost = has ? sessionCost(t.byModel, fx) : null
+        // 「今天」：同口径只算今天的记录。没有今天的记录就给 0（而不是 null），
+        // 因为「今天没花」是确定的事实，和「查不到会话」是两回事。
+        const dayHas = !!t && Object.keys(t.dayByModel || {}).length > 0
+        const dayCost = dayHas ? sessionCost(t.dayByModel, fx) : null
         return [id, {
           title: sessionTitles.get(id) || '',
           // 库里查不到这个会话（hash 形式的外部会话、或被清理过）时给 null，
           // 让面板回退到「窗口内求和」，而不是谎报 0 元。
           cny: has ? Math.round(cost.cny * 1e6) / 1e6 : null,
+          dayCny: has ? Math.round((dayCost ? dayCost.cny : 0) * 1e6) / 1e6 : null,
+          dayRequests: dayHas ? 1 : 0,
           unpriced: has ? cost.unpriced : 0,
           models: has ? cost.parts.map(p => p.model) : [],
         }]
