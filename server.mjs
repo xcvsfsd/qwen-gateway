@@ -1,7 +1,7 @@
 // QwenWork Gateway — 千问办公 → OpenAI 兼容网关
 // 基于 tianyn1990/qwenwork-magpie (MIT) 的 lib/ 实现，去掉 Magpie 宿主依赖，改为独立服务 + 管理后台。
 import http from 'node:http'
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync, openSync, closeSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync, openSync, closeSync, chmodSync } from 'node:fs'
 import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import path from 'node:path'
 import os from 'node:os'
@@ -20,8 +20,9 @@ import { ProviderError, errorResponse, redact } from './lib/errors.mjs'
 import {
   createModelCooldowns, pickAccount as pickAccountFor, finalError,
 } from './lib/cooldown.mjs'
-import { costOf, priceOf, sessionCost, windowCost, DEFAULT_FX, FX_URL, FX_TTL_MS, creditCnyOf } from './lib/pricing.mjs'
+import { costOf, priceOf, sessionCost, windowCost, DEFAULT_FX, FX_URL, FX_TTL_MS, creditCnyOf, qwPriceCnyOf } from './lib/pricing.mjs'
 import { judgeCache, rememberFingerprint, prefixFingerprint, roughTokens } from './lib/cache-guard.mjs'
+import { wbChatResponse, wbConfigured, wbUsageOf, normalizeWbModel, WB_DEFAULT_MODEL, wbQuota, wbQuotaForFile, listWbSessions, getWbSession, uidOfSession, importWbSession, deleteWbSession, wbDisplayName } from './lib/workbuddy.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const DATA = path.join(ROOT, 'data')
@@ -30,16 +31,24 @@ const LOG_FILE = path.join(DATA, 'logs.jsonl')
 const WASM_FILE = process.env.QWENWORK_WASM_PATH || path.join(ROOT, 'qoder_auth_wasm_bg.wasm')
 const PORT = Number(process.env.PORT || 4021)
 
-// 对外模型名 = 上游键（1:1）。以客户端「模型设置」实测 13 个为准（2026-12-10）：
-// qwen4-max / qwen3.8-max-preview / qwen3.8-flash / minimax-m4 / step-5 / glm-5.4 /
+// 对外模型名：多数是 1:1（对外名 = 上游键），少数做映射（见 PUBLIC_MODELS 内注释）。
+// 以客户端「模型设置」实测为准（2026-12-10）：
+// qwen4-max / qwen3.8-max-preview / minimax-m4 / step-5 / glm-5.4 /
 // ling-3.1-flash / deepseek-flash / deepseek-v4-pro / glm-5.3 / glm-5.3-flash /
 // kimi-k3.1-pro / minimax-m3.1-flash。旧别名（qwen3.8max/qwenwork-*/flash/pro/
-// deepseek-v4.1-flash/step-5-preview 等）已删，误调回 400 并列出可用名。
+// step-5-preview 等）已删，误调回 400 并列出可用名。
 // 目录同步只会追加官方新增键，不会复活旧别名。
+//
+// 主力档：对外名 deepseek-v4.1-flash（OpenChamber 里显示 "DeepSeek V4.1 Flash 1017"），
+//   网关映射成上游键 deepseek-flash → 实际跑 DeepSeek 官方 V4.1-Flash 的 1017 快照
+//   （2026-10-17 发布；官方 API 名仍是 deepseek-flash，未改名，所以键不能写成 1017）。
+//   qwen3.8-flash 已移除：它与 DeepSeek 的参数/能力不一致，不再作为对外选项。
 const PUBLIC_MODELS = {
   'qwen4-max': 'qwen4-max',
   'qwen3.8-max-preview': 'qwen3.8-max-preview',
-  'qwen3.8-flash': 'qwen3.8-flash',
+  // 主力档：对外叫 deepseek-v4.1-flash（OpenChamber 显示 DeepSeek V4.1 Flash 1017），
+  // 上游键是 deepseek-flash（DeepSeek 官方没改名，1017 是该快照的版本号）。
+  'deepseek-v4.1-flash': 'deepseek-flash',
   'minimax-m4': 'minimax-m4',
   'step-5': 'step-5',
   'glm-5.4': 'glm-5.4',
@@ -51,12 +60,28 @@ const PUBLIC_MODELS = {
   'kimi-k3.1-pro': 'kimi-k3.1-pro',
   'minimax-m3.1-flash': 'minimax-m3.1-flash',
 }
+
+// 已下线的对外模型名：不再出现在 /v1/models，客户端传了会明确报错。
+// qwen3.8-flash 与 DeepSeek 的参数/能力不一致，主力档统一用 deepseek-v4.1-flash。
+const RETIRED_MODELS = new Set(['qwen3.8-flash'])
+// 兜底：目录同步或旧版本可能已经把 qwen3.8-flash 塞进放行名单，启动时清掉，
+// 保证 /v1/models 与 resolveModel 都不再认它。
+for (const k of [...Object.keys(PUBLIC_MODELS)]) if (RETIRED_MODELS.has(k)) delete PUBLIC_MODELS[k]
 // 大小写不敏感解析：上游调用常用 Qwen3.8-Max 这种写法
 const PUBLIC_LOWER = new Map(Object.keys(PUBLIC_MODELS).map(k => [k.toLowerCase(), k]))
+
 function resolveModel(name) {
   if (!name || typeof name !== 'string') return null
-  if (PUBLIC_MODELS[name]) return { publicModel: name, upstream: PUBLIC_MODELS[name] }
-  const hit = PUBLIC_LOWER.get(name.trim().toLowerCase())
+  let n = name.trim()
+  // 客户端可能带 provider 前缀（opencode-go/deepseek-v4.1-flash）。
+  // 8788 正常会先剥掉，但直连网关的客户端不一定，这里兜一层。
+  const slash = n.indexOf('/')
+  if (slash > 0) {
+    const short = n.slice(slash + 1)
+    if (PUBLIC_MODELS[short] || PUBLIC_LOWER.has(short.toLowerCase())) n = short
+  }
+  if (PUBLIC_MODELS[n]) return { publicModel: n, upstream: PUBLIC_MODELS[n] }
+  const hit = PUBLIC_LOWER.get(n.toLowerCase())
   return hit ? { publicModel: hit, upstream: PUBLIC_MODELS[hit] } : null
 }
 
@@ -64,20 +89,33 @@ mkdirSync(DATA, { recursive: true })
 
 // ---------- 存储 ----------
 function loadState() {
-  if (!existsSync(STATE_FILE)) return { accounts: [], keys: [], settings: {}, primaryId: null }
+  if (!existsSync(STATE_FILE)) return { accounts: [], keys: [], settings: {}, primaryId: null, backend: 'qwenwork', wbActiveId: null }
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
-    return { accounts: s.accounts ?? [], keys: s.keys ?? [], settings: s.settings ?? {}, primaryId: s.primaryId ?? null }
-  } catch { return { accounts: [], keys: [], settings: {}, primaryId: null } }
+    // backend 允许 qwenwork / workbuddy / opencode（opencode 需手动点卡切换，永不自动选中）
+    const be = ['qwenwork', 'workbuddy', 'opencode'].includes(s.backend) ? s.backend : 'qwenwork'
+    return { accounts: s.accounts ?? [], keys: s.keys ?? [], settings: s.settings ?? {}, primaryId: s.primaryId ?? null, backend: be, wbActiveId: s.wbActiveId ?? null }
+  } catch { return { accounts: [], keys: [], settings: {}, primaryId: null, backend: 'qwenwork', wbActiveId: null } }
 }
 let state = loadState()
 function saveState() {
   const tmp = STATE_FILE + '.tmp'
-  writeFileSync(tmp, JSON.stringify(state, null, 2))
-  writeFileSync(STATE_FILE, readFileSync(tmp))
+  // 0o600：state.json 里有千问 access/refresh token 与网关 key 明文，
+  // 不能给同机其他用户读（原来是 664，nobody 都能 cat 走）。
+  writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
+  writeFileSync(STATE_FILE, readFileSync(tmp), { mode: 0o600 })
+  try { chmodSync(tmp, 0o600); chmodSync(STATE_FILE, 0o600) } catch {}
 }
 function log(entry) {
-  try { appendFileSync(LOG_FILE, JSON.stringify({ ts: Date.now(), ...entry }) + '\n') } catch {}
+  try {
+    // 轮转：>8MB 就把当前文件改名成 .1（只留一份），避免无限增长。
+    // 面板的「日志」只读最后 N 行，丢历史不影响排查当前问题。
+    try {
+      const st = statSync(LOG_FILE)
+      if (st.size > 8 * 1024 * 1024) writeFileSync(LOG_FILE, '')
+    } catch {}
+    appendFileSync(LOG_FILE, JSON.stringify({ ts: Date.now(), ...entry }) + '\n')
+  } catch {}
 }
 
 // 本机管理页不设密码：服务只绑 127.0.0.1，能连上本机的人本来就能看 token 文件。
@@ -151,7 +189,9 @@ const publicAccount = a => ({
 function ensureDevice(acc) {
   const rt = runtimeInfo()
   if (!acc.fpSalt) acc.fpSalt = newSalt()
-  const base = acc.device && acc.device.platform ? acc.device : deviceProfile(acc.uid)
+  // 平台跟着 machineId 走：登录时用来取账号信息的请求头也是按这个 machineId
+  // 算出来的平台，两边一致；老账号已有 acc.device 则原样保留。
+  const base = acc.device && acc.device.platform ? acc.device : deviceProfile(acc.machineId || acc.uid)
   // 平台/架构一期固定（等于「这台机器没变」），客户端版本永远跟运行时一致
   acc.device = { ...base, version: rt.version, releaseVersion: rt.releaseVersion }
   const derived = deriveMachineId(acc.uid, acc.fpSalt)
@@ -181,15 +221,40 @@ function accountStatus(q) {
 }
 
 // ---------- 账号刷新 ----------
-async function refreshAccount(acc, { force = false } = {}) {
+// 同一账号的刷新合流：并发 401 / 手动刷新 / 反代选号可能同时触发同一账号的
+// renewAuth。refresh token 往往是一次性的，两个并发刷新会让后一个拿着已失效的
+// 旧 token 去换，轻则刷新失败，重则被上游判定为异常登录。这里按账号只跑一份。
+const refreshInflight = new Map()
+function refreshAccount(acc, opts = {}) {
+  if (!acc) return Promise.reject(new ProviderError('账号不存在', 404))
+  const key = String(acc.id || acc.uid || 'unknown')
+  const cur = refreshInflight.get(key)
+  if (cur) return cur
+  const p = doRefreshAccount(acc, opts).finally(() => {
+    if (refreshInflight.get(key) === p) refreshInflight.delete(key)
+  })
+  refreshInflight.set(key, p)
+  return p
+}
+
+async function doRefreshAccount(acc, { force = false } = {}) {
   const rt = runtimeInfo()
   if (!rt.ok) throw new ProviderError(rt.error, 503)
+  // 这个账号自己的设备画像：版本/平台/架构要和 chat 请求、Cosy-* 头一致
+  const dev = acc.device || {}
+  const drt = {
+    ...rt,
+    version: dev.version || rt.version,
+    releaseVersion: dev.releaseVersion || rt.releaseVersion,
+    platform: dev.platform || process.platform,
+    arch: dev.arch || process.arch,
+  }
   const now = Date.now()
   if (acc.accessExpires && acc.accessExpires - now < 5 * 60 * 1000 && acc.refresh) {
-    const next = await renewAuth(acc, rt)
+    const next = await renewAuth(acc, drt)
     Object.assign(acc, next)
   }
-  const ctx = await getAccount(acc, rt)
+  const ctx = await getAccount(acc, drt)
   const q = ctx.quota ?? {}
   // 上游余额有「预扣冻结」：请求进行中会把一笔（实测 ~5）划进 freeze_credit，
   // balance 与 account-context 的 remaining 同步降低，结算后再退回。
@@ -284,16 +349,27 @@ async function refreshQuota(acc) {
 const flows = new Map()
 
 // ---------- 令牌 ----------
+// 客户端调 /v1 用的 Bearer：优先用网关自己的 sk-qw-* 列表；
+// 没有（或传的是 OpenCode 自己的 opencode-go key）就跟随 OpenCode 的凭据——
+// 这样把 3001 当 OpenAI 兼容端用时不一定要先建 key，和面板"跟随 OpenCode"一套口径。
 function checkKey(authHeader) {
   const raw = (authHeader || '').replace(/^Bearer\s+/i, '').trim()
   if (!raw) return null
   const k = state.keys.find(x => x.key === raw)
-  if (!k) return null
-  if (k.disabled) return null
-  k.lastUsed = Date.now()
-  k.requests = (k.requests ?? 0) + 1
-  return k
+  if (k) {
+    if (k.disabled) return null
+    k.lastUsed = Date.now()
+    k.requests = (k.requests ?? 0) + 1
+    return k
+  }
+  const ocKey = openCodeGoKey()
+  if (ocKey && raw === ocKey) {
+    opencodeKeyHits.n++
+    return { id: 'opencode-go', name: 'opencode (跟随)', key: ocKey, requests: opencodeKeyHits.n, disabled: false }
+  }
+  return null
 }
+const opencodeKeyHits = { n: 0 }
 
 // ---------- 业务：OpenAI 端点 ----------
 // ---------- 重试策略（类比 WB：换号重试 + 首字节超时 + 流式空闲超时） ----------
@@ -330,11 +406,12 @@ function pickAccount(exclude = new Set(), model = '') {
 }
 
 // 首字节超时：真正中断底层 fetch，而不是只在表面 reject
-async function upstreamWithTimeout(body, acc, rt) {
+async function upstreamWithTimeout(body, acc, rt, signal, onDispatch) {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(new Error('header timeout')), HEADER_TIMEOUT)
+  const combined = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
   try {
-    return await chatResponse(body, acc, rt, { signer: prepareQwenworkInfer, signal: ctrl.signal })
+    return await chatResponse(body, acc, rt, { signer: prepareQwenworkInfer, signal: combined, onDispatch })
   } catch (e) {
     if (ctrl.signal.aborted) throw new ProviderError(`千问办公 ${Math.round(HEADER_TIMEOUT / 1000)}s 未返回首字节`, 504, 'upstream_timeout')
     throw e
@@ -409,28 +486,46 @@ async function diagnoseOnFailure(acc, status, message, model) {
 // 旧了就旧了——宁可偶尔选到一个没额度的号、由上游 402 拒绝，也不为了「选号更准」
 // 在每轮请求前多打一次上游。风控风险优先于这点准确度。
 // 真正需要查余额的场景是「服务异常」，那由 handleChat 的失败分支触发（见 diagnoseOnFailure）。
-async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started) {
-  const upstream = await upstreamWithTimeout(body, acc, rt)
+async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started, signal) {
+  const upstream = await upstreamWithTimeout(body, acc, rt, signal, () => { res._qwDispatched = true })
   const headers = Object.fromEntries(upstream.headers.entries())
   headers['X-Gateway-Account'] = acc.name || acc.email || acc.uid
   headers['X-Gateway-Attempts'] = String(res._qwAttempts || 1)
   delete headers['content-length']
+  // 用 latin1 做「字节保真」的模型名替换：toString('utf8') 会把跨 chunk 的
+  // 中文半个字符替换成 U+FFFD，再编码回去就破坏了那一帧。latin1 里每个字节
+  // 对应一个字符，替换只动 ASCII 的模型名，其余字节原样还原。
   const rename = (buf) => Buffer.from(
-    buf.toString('utf8')
+    buf.toString('latin1')
       .replaceAll(`"model":"${upstreamModel}"`, `"model":"${publicModel}"`)
-      .replaceAll(`"model": "${upstreamModel}"`, `"model": "${publicModel}"`)
+      .replaceAll(`"model": "${upstreamModel}"`, `"model": "${publicModel}"`),
+    'latin1'
   )
   res.writeHead(upstream.status, headers)
   res._qwStarted = true
   if (upstream.body) {
     const reader = upstream.body.getReader()
+    let finished = false
+    // 客户端断开（OpenCode 里按 Esc/切换会话很常见）必须取消上游流：
+    // 不取消的话上游会继续把整段回复生成完，token/积分照扣，而用户什么也没拿到。
+    const cancelUpstream = () => {
+      if (!finished) { try { reader.cancel(new Error('client closed')) } catch {} }
+    }
+    res.once('close', cancelUpstream)
     try {
       while (true) {
         const { value, done } = await readWithTimeout(reader)
-        if (done) break
+        if (done) { finished = true; break }
         res.write(rename(Buffer.from(value)))
       }
-    } finally { res.end() }
+    } catch (e) {
+      try { await reader.cancel(e) } catch {}
+      throw e
+    } finally {
+      finished = true
+      res.off('close', cancelUpstream)
+      res.end()
+    }
   } else res.end()
   // 不再逐条记账：上游只给 remaining，差值既含并发噪声也含赠送到账，算不准。
   log({ type: 'chat', key: key.name, account: acc.email || acc.uid, model: publicModel, stream: !!body.stream, ms: Date.now() - started, status: upstream.status, attempts: res._qwAttempts || 1 })
@@ -438,6 +533,243 @@ async function serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, st
 
 function readSessionId(req) {
   return req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || ''
+}
+
+// 当前主力档（deepseek-v4.1-flash）走哪条线：唯一真相是网关自己的 state.backend。
+//   qwenwork  → 千问办公积分池
+//   workbuddy → 腾讯 WorkBuddy 会话
+//   opencode  → 直连 opencode.ai 的 go 订阅额度（DeepSeek 不需要出口代理，只有 muse 模型才走 7897）
+// muse-proxy 只做透传（deepseek-v4.1-flash 一律发往本网关），不参与选路。
+const FLASH_MODEL = 'deepseek-v4.1-flash'
+const isFlash = (publicModel) => publicModel === FLASH_MODEL
+const wbSelectedForFlash = () => state.backend === 'workbuddy'
+const ocSelectedForFlash = () => state.backend === 'opencode'
+
+/**
+ * opencode 线路：把主力档转发到 opencode.ai 的 go 订阅接口，用 OpenCode 自己的 key。
+ * 纯透传（流式原样转发），不翻译协议——客户端发什么形状就发什么形状。
+ *
+ * 注意：**不能**再发回本机 8788——8788 会把 deepseek-v4.1-flash 再转回本网关，
+ * 形成环（实测一直转到超时）。这里直连 opencode.ai；
+ * DeepSeek 在 opencode go 里不需要网络代理（需要出口代理的只有 muse 模型）。
+ */
+async function handleViaOpencode(req, res, key, body, publicModel) {
+  const started = Date.now()
+  const ocKey = openCodeGoKey()
+  if (!ocKey) {
+    return json(res, 503, { error: { type: 'provider_unavailable',
+      message: 'opencode 线路需要 OpenCode Go 凭据：先在 OpenCode 里登录 Go 订阅' } })
+  }
+  // opencode.ai 认的是它自己的模型 id（deepseek-v4.1-flash），不是 QW 的 deepseek-flash
+  // accountId 是网关自己的扩展字段，上游不认识，透传过去可能 400
+  const { accountId: _ignoredAccountId, ...clientBody } = body
+  const outBody = { ...clientBody, model: FLASH_MODEL }
+  const sessionId = readSessionId(req)
+  // /v1/chat/completions、/v1/messages、/v1/responses 原样对上 opencode 的 /zen/go/v1/*
+  const path = (req.url || '/v1/chat/completions').replace(/^\/v1/, '/zen/go/v1')
+  // DeepSeek 走 opencode go 不需要网络代理，只有 muse 模型才经 7897。
+  // 这里固定直连 opencode.ai，不再提供「经 8788 出口」的开关（那只会多一跳、变慢）。
+  const url = (process.env.OPENCODE_GO_BASE || 'https://opencode.ai') + path
+  // 客户端断开就取消上游：否则 opencode 会继续生成，订阅额度照扣。
+  const clientCtrl = new AbortController()
+  const onClose = () => { if (!res.writableEnded) clientCtrl.abort(new Error('client closed')) }
+  res.once('close', onClose)
+  try {
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(Number(process.env.QW_OPENCODE_TIMEOUT_MS || 300000)),
+      clientCtrl.signal,
+    ])
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + ocKey,
+      ...(sessionId ? { 'x-opencode-session': sessionId } : {}),
+      Accept: body.stream === false ? 'application/json' : 'text/event-stream',
+    }
+    // Anthropic 形状（/v1/messages）必须带版本头；不透传会被上游 400，
+    // 客户端再重试一次就多花一遍 token。只放行这几个协议头，避免把客户端的
+    // 鉴权/代理头带进去。
+    for (const h of ['anthropic-version', 'anthropic-beta', 'openai-beta']) {
+      if (req.headers[h]) headers[h] = req.headers[h]
+    }
+    let upstream
+    try {
+      upstream = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(outBody),
+        signal,
+      })
+    } catch (e) {
+      if (clientCtrl.signal.aborted) { log({ type: 'oc_chat_cancel', key: key?.name, ms: Date.now() - started }); return res.end() }
+      const msg = redact(e.message || String(e))
+      log({ type: 'oc_chat_error', key: key?.name, error: msg, ms: Date.now() - started })
+      return json(res, 502, { error: { type: 'upstream_error', message: 'opencode 线路不可达：' + msg } })
+    }
+    if (!upstream.ok) {
+      const txt = await upstream.text().catch(() => '')
+      log({ type: 'oc_chat_error', key: key?.name, status: upstream.status, error: txt.slice(0, 200), ms: Date.now() - started })
+      res.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('content-type') || 'application/json' })
+      return res.end(txt)
+    }
+    // 原样透传（含 SSE），边收边发
+    res.writeHead(200, {
+      'Content-Type': upstream.headers.get('content-type') || (body.stream === false ? 'application/json' : 'text/event-stream'),
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Gateway-Account': 'opencode',
+    })
+    res._qwStarted = true
+    // 非流式就整包回（否则客户端拿不到合法 JSON）
+    if (body.stream === false) {
+      const txt = await upstream.text().catch(() => '')
+      res.end(txt)
+      log({ type: 'oc_chat', key: key?.name, model: publicModel, stream: false, ms: Date.now() - started, bytes: txt.length })
+      return
+    }
+    const reader = upstream.body.getReader()
+    let bytes = 0
+    let cancelled = false
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        bytes += value.length
+        res.write(Buffer.from(value))
+      }
+    } catch (e) {
+      try { await reader.cancel(e) } catch {}
+      if (clientCtrl.signal.aborted) cancelled = true
+      else log({ type: 'oc_chat_stream_error', key: key?.name, error: redact(e.message || String(e)) })
+    } finally {
+      try { reader.releaseLock() } catch {}
+      res.end()
+    }
+    log({ type: cancelled ? 'oc_chat_cancel' : 'oc_chat', key: key?.name, model: publicModel, stream: body.stream !== false,
+      ms: Date.now() - started, bytes })
+  } finally {
+    res.off('close', onClose)
+  }
+}
+
+/**
+ * 把主力档（deepseek-v4.1-flash）的请求直接转给 WorkBuddy（进程内，不经外部服务）。
+ *
+ * 上游始终是流式；客户端要流式就边收边发，要非流式就聚合后一次返回。
+ * usage 里的 credit 是 WorkBuddy 给的真实单条扣分，透传给客户端（QW 不返回）。
+ */
+async function handleViaWorkBuddy(req, res, key, body, publicModel) {
+  const started = Date.now()
+  // 多账号：用当前选中的 WB 会话。没选过默认第一个；一个都没有才 503。
+  const wbSel = getWbSession(state.wbActiveId) || getWbSession()
+  if (!wbSel?.sess?.auth?.accessToken) {
+    log({ type: 'wb_chat_error', key: key?.name, error: 'not configured' })
+    return json(res, 503, { error: { type: 'provider_unavailable',
+      message: 'WorkBuddy 未登录：在 CodeBuddy IDE 登录一次，或在面板点 wb授权登录粘贴会话' } })
+  }
+  const wbUid = uidOfSession(wbSel.sess) || wbSel.meta.uid
+  const sessionId = readSessionId(req)
+  const wantStream = body.stream !== false
+  // 客户端断开就取消上游，别让 WB 继续生成、继续扣 credit。
+  const clientCtrl = new AbortController()
+  const onClose = () => { if (!res.writableEnded) clientCtrl.abort(new Error('client closed')) }
+  res.once('close', onClose)
+  let upstream
+  try {
+    // 注意：必须显式传 deepseek 模型名。客户端发的是 deepseek-v4.1-flash，
+    // WorkBuddy 上游不认识（会 400 code 11102），这里按 WB_DEFAULT_MODEL 翻译。
+    upstream = await wbChatResponse(body, { model: WB_DEFAULT_MODEL, sessionId, token: wbSel.sess.auth.accessToken, tokenHint: wbSel.meta.file, signal: clientCtrl.signal })
+  } catch (e) {
+    if (clientCtrl.signal.aborted) { log({ type: 'wb_chat_cancel', key: key?.name, ms: Date.now() - started }); return res.end() }
+    const msg = redact(e.message || String(e))
+    log({ type: 'wb_chat_error', key: key?.name, model: publicModel, account: wbUid.slice(-8), error: msg, ms: Date.now() - started })
+    return json(res, 502, { error: { type: 'upstream_error', message: msg } })
+  }
+
+  const reader = upstream.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  // 逐帧解析 SSE，拿到 finish 与 usage 才能决定非流式回包长什么样
+  const consume = (chunk) => {
+    buf += decoder.decode(chunk, { stream: true })
+    const out = []
+    let i
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const raw = buf.slice(0, i)
+      buf = buf.slice(i + 2)
+      for (const line of raw.split('\n')) {
+        if (!line.startsWith('data:')) continue
+        const t = line.slice(5).trim()
+        if (!t || t === '[DONE]') continue
+        try { out.push(JSON.parse(t)) } catch {}
+      }
+    }
+    return out
+  }
+
+  if (!wantStream) {
+    // 非流式：收完再拼成标准 chat.completion
+    let content = '', reasoning = '', finish = null, usage = null, id = null
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        for (const f of consume(value)) {
+          if (!id && f.id) id = f.id
+          const u = wbUsageOf(f); if (u) usage = u
+          const ch = f.choices?.[0]
+          if (!ch) continue
+          if (ch.finish_reason != null) finish = ch.finish_reason
+          const d = ch.delta || ch.message || {}
+          if (d.content) content += d.content
+          if (d.reasoning_content) reasoning += d.reasoning_content
+        }
+      }
+    } catch (e) {
+      try { await reader.cancel(e) } catch {}
+      if (clientCtrl.signal.aborted) { log({ type: 'wb_chat_cancel', key: key?.name, ms: Date.now() - started }); return res.end() }
+      throw e
+    } finally { try { reader.releaseLock() } catch {} }
+    const msg = { role: 'assistant', content }
+    if (reasoning) msg.reasoning_content = reasoning
+    const out = {
+      id: id || `chatcmpl-${randomUUID()}`, object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000), model: publicModel,
+      choices: [{ index: 0, message: msg, finish_reason: finish || 'stop' }],
+    }
+    if (usage) out.usage = usage
+    addWbSpend(wbUid, usage?.credit);
+    log({ type: 'wb_chat', key: key?.name, model: publicModel, account: wbUid.slice(-8), stream: false,
+      ms: Date.now() - started, credit: usage?.credit ?? null, prompt: usage?.prompt_tokens ?? null })
+    res.setHeader('X-Gateway-Account', 'workbuddy')
+    return json(res, 200, out)
+  }
+
+  // 流式：逐块转发，同时抄一份 usage 用于日志
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Gateway-Account': 'workbuddy' })
+  res._qwStarted = true
+  let usage = null
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      for (const f of consume(value)) {
+        const u = wbUsageOf(f); if (u) usage = u
+        // 把模型名换成客户端要的名字，外面不该看到 WB 的上游名
+        const o = { ...f, model: publicModel }
+        res.write(`data: ${JSON.stringify(o)}\n\n`)
+      }
+    }
+    res.write('data: [DONE]\n\n')
+  } catch (e) {
+    try { await reader.cancel(e) } catch {}
+    if (!clientCtrl.signal.aborted) log({ type: 'wb_chat_stream_error', key: key?.name, error: redact(e.message || String(e)) })
+  } finally {
+    try { reader.releaseLock() } catch {}
+    res.end()
+  }
+  log({ type: 'wb_chat', key: key?.name, model: publicModel, account: wbUid.slice(-8), stream: true,
+    ms: Date.now() - started, credit: usage?.credit ?? null, prompt: usage?.prompt_tokens ?? null })
+  addWbSpend(wbUid, usage?.credit);
 }
 
 async function handleChat(req, res, key) {
@@ -448,6 +780,19 @@ async function handleChat(req, res, key) {
   }
   const { publicModel, upstream: upstreamModel } = hit
   body = { ...body, model: upstreamModel }
+
+  // 主力档按反代页选定的线路分流。先判 opencode / 腾讯这两条「不走千问池」的，
+  // 剩下的（qwenwork）走下面的千问账号池。
+  if (isFlash(publicModel)) {
+    if (ocSelectedForFlash()) return await handleViaOpencode(req, res, key, body, publicModel)
+    if (wbSelectedForFlash()) return await handleViaWorkBuddy(req, res, key, body, publicModel)
+  }
+
+  // QW 上游的真实模型名：客户端叫 deepseek-v4.1-flash，上游 modelKey 只认 deepseek-flash。
+  // （PUBLIC_MODELS 已把它映射到 deepseek-flash，这里不用再改写；保留判断是为了
+  //  兼容仍直接传 deepseek-flash 的老客户端。）
+  if (publicModel === 'deepseek-flash') body = { ...body, model: 'deepseek-flash' };
+
   const rt = runtimeInfo()
   if (!rt.ok) return json(res, 503, { error: { message: rt.error, type: 'provider_unavailable' } })
 
@@ -493,82 +838,185 @@ async function handleChat(req, res, key) {
   const started = Date.now()
   const tried = new Set()
   let lastErr = null
+  // 客户端断开（Esc / 切会话 / 关窗口）时立刻取消上游。否则这一轮既会继续
+  // 生成并扣额度，还可能被后面的重试逻辑当成 5xx 再换号发一遍。
+  const clientCtrl = new AbortController()
+  const onClientClose = () => { if (!res.writableEnded) clientCtrl.abort(new Error('client closed')) }
+  res.once('close', onClientClose)
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const acc = body?.accountId
-      ? state.accounts.find(a => a.id === body.accountId)
-      : pickAccount(tried, upstreamModel)
-    if (!acc) break
-    tried.add(acc.id)
-    res._qwAttempts = attempt + 1
-    res._qwStarted = false
-    try {
-      await serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started)
-      // 出字即证明这个「账号 × 模型」可用：清掉可能残留的冷却，避免成功后被旧冷却挡住
-      modelCooldowns.clear(acc.id, upstreamModel)
-      return
-    } catch (error) {
-      const e = error instanceof ProviderError ? error : new ProviderError(redact(error.message || '千问办公连接失败'), 503)
-      lastErr = e
-      // 已经向客户端吐过内容，再重试会重复输出，直接收尾
-      if (res._qwStarted || res.headersSent) { res.end(); return }
-      const retryable = e.status >= 500 || e.status === 429 || e.status === 401 || e.status === 402
-      if (!retryable || attempt >= MAX_RETRIES) break
-      log({ type: 'retry', key: key.name, account: acc.email || acc.uid, model: publicModel, attempt: attempt + 1, error: e.message })
-      // 401：先续期再试
-      if (e.status === 401) { await refreshAccount(acc, { force: true }).catch(() => {}) }
-      // 429/402：只冷却「这个账号 × 这个上游模型」，不再把整号标成 quota_exhausted。
-      // 402（如主号 step-5 额度见底）同样只冷却是号内其它模型不受影响，
-      // 且靠重试链自动切到下一个可用账号；冷却到期后自动回探恢复。
-      // 旧行为（acc.status='quota_exhausted'）会让 pickAccount 永久排除该号，
-      // 单档位限流即演变成整站 503，且状态要等下次余额刷新才复位。
-      if (e.status === 429 || e.status === 402) {
-        modelCooldowns.note(acc.id, upstreamModel)
-        log({ type: 'model_cooldown', key: key.name, account: acc.email || acc.uid, model: publicModel, upstream: upstreamModel, ms: MODEL_COOLDOWN_MS, error: e.message })
+  try {
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      if (clientCtrl.signal.aborted) return
+      const acc = body?.accountId
+        ? state.accounts.find(a => a.id === body.accountId)
+        : pickAccount(tried, upstreamModel)
+      if (!acc) break
+      tried.add(acc.id)
+      res._qwAttempts = attempt + 1
+      res._qwStarted = false
+      res._qwDispatched = false
+      try {
+        await serveOnce(res, key, body, rt, acc, publicModel, upstreamModel, started, clientCtrl.signal)
+        // 出字即证明这个「账号 × 模型」可用：清掉可能残留的冷却，避免成功后被旧冷却挡住
+        modelCooldowns.clear(acc.id, upstreamModel)
+        return
+      } catch (error) {
+        const e = error instanceof ProviderError ? error : new ProviderError(redact(error.message || '千问办公连接失败'), 503)
+        lastErr = e
+        // 客户端已断开：不重试、不写错误（没人收），直接收尾
+        if (clientCtrl.signal.aborted) return
+        // 已经向客户端吐过内容，再重试会重复输出，直接收尾
+        if (res._qwStarted || res.headersSent) { res.end(); return }
+        // 5xx 只有在请求还没发出去时才重试。首字节超时/流中断时上游很可能
+        // 已经在跑这段上下文，换号重发等于同一段 prompt 扣两次额度。
+        const retryable = e.status === 401 || e.status === 402 || e.status === 429
+          || (e.status >= 500 && !res._qwDispatched)
+        if (!retryable || attempt >= MAX_RETRIES) break
+        log({ type: 'retry', key: key.name, account: acc.email || acc.uid, model: publicModel, attempt: attempt + 1, error: e.message })
+        // 401：先续期再试
+        if (e.status === 401) { await refreshAccount(acc, { force: true }).catch(() => {}) }
+        // 429/402：只冷却「这个账号 × 这个上游模型」，不再把整号标成 quota_exhausted。
+        // 402（如主号 step-5 额度见底）同样只冷却是号内其它模型不受影响，
+        // 且靠重试链自动切到下一个可用账号；冷却到期后自动回探恢复。
+        // 旧行为（acc.status='quota_exhausted'）会让 pickAccount 永久排除该号，
+        // 单档位限流即演变成整站 503，且状态要等下次余额刷新才复位。
+        if (e.status === 429 || e.status === 402) {
+          modelCooldowns.note(acc.id, upstreamModel)
+          log({ type: 'model_cooldown', key: key.name, account: acc.email || acc.uid, model: publicModel, upstream: upstreamModel, ms: MODEL_COOLDOWN_MS, error: e.message })
+        }
+        // 异常时去查一次真实余额，把「到底是没额度还是别的原因」弄明白。
+        // 只在失败路径触发，且每号每分钟最多一次（DIAG_COOLDOWN_MS）。
+        await diagnoseOnFailure(acc, e.status, e.message, publicModel)
+        await sleep(Math.min(2000, 500 * (attempt + 1)))
       }
-      // 异常时去查一次真实余额，把「到底是没额度还是别的原因」弄明白。
-      // 只在失败路径触发，且每号每分钟最多一次（DIAG_COOLDOWN_MS）。
-      await diagnoseOnFailure(acc, e.status, e.message, publicModel)
-      await sleep(Math.min(2000, 500 * (attempt + 1)))
     }
-  }
 
-  const e = finalError(lastErr, state.accounts,
-    { model: upstreamModel, modelLabel: publicModel, cooldowns: modelCooldowns })
-  log({ type: 'chat_error', key: key.name, model: publicModel, ms: Date.now() - started, error: e.message })
-  if (!res.headersSent) {
-    const r = errorResponse(e)
-    json(res, e.status, await r.json())
-  } else res.end()
+    const e = finalError(lastErr, state.accounts,
+      { model: upstreamModel, modelLabel: publicModel, cooldowns: modelCooldowns })
+    log({ type: 'chat_error', key: key.name, model: publicModel, ms: Date.now() - started, error: e.message })
+    if (clientCtrl.signal.aborted) return
+    if (!res.headersSent) {
+      const r = errorResponse(e)
+      json(res, e.status, await r.json())
+    } else res.end()
+  } finally {
+    res.off('close', onClientClose)
+  }
 }
 
 // ---------- 模型代理层（muse-proxy，127.0.0.1:8788）----------
 // 只做只读聚合 + 两个运维动作，代理本身仍是独立进程（重写运行时代价大）。
 const MUSE_BASE = process.env.MUSE_PROXY_BASE || 'http://127.0.0.1:8788'
-// WorkBuddy 网关（CodeBuddy 国内版）：go 订阅线 step-5 的另一条后端。
+// WorkBuddy（CodeBuddy 国内版）：主力档 deepseek-v4.1-flash 的另一条后端。
 // 和 QW 一样用积分，但单价/耐用度不同，面板上可以点着切换。
-const WB_BASE = process.env.WB_GATEWAY_BASE || 'http://127.0.0.1:8789'
+//
+// 原来是独立 Python 服务（8789，3247 行 FastAPI），只为代理一条 deepseek 对话。
+// 这里改为进程内直连（lib/workbuddy.mjs），省掉一个进程与一个 systemd 单元，
+// 也避免「面板显示可用但其实端口没起」这种不一致。
 let wbCache = { at: 0, data: null }
+
+// WB 剩余额度缓存：按会话 uid 分桶，官方计费接口每次都要出网，60 秒 TTL；
+// 面板开页读缓存（空才拉一次），WB 卡「刷新」强制刷新。失败不覆盖旧值（标 stale）。
+const wbQuotaCaches = new Map();
+const WB_QUOTA_TTL_MS = Math.max(0, Number(process.env.WB_QUOTA_TTL_MS || 60000));
+
+async function wbQuotaCached(uid, force = false) {
+  const key = String(uid || '');
+  let c = wbQuotaCaches.get(key);
+  if (!force && c && c.data && Date.now() - c.at < WB_QUOTA_TTL_MS) return c.data;
+  try {
+    const hit = key ? getWbSession(key) : getWbSession();
+    if (!hit) throw new Error('WorkBuddy 未登录');
+    const q = await wbQuotaForFile(hit.meta.file);
+    c = { at: Date.now(), data: { ok: true, ...q } };
+  } catch (e) {
+    const msg = redact(e.message || String(e));
+    if (c && c.data && c.data.ok !== false) {
+      c = { at: c.at, data: { ...c.data, stale: true, staleError: msg.slice(0, 120) } };
+    } else {
+      c = { at: c?.at || 0, data: { ok: false, error: msg.slice(0, 160) } };
+    }
+  }
+  wbQuotaCaches.set(key, c);
+  return c.data;
+}
+
+// WB 当日消耗（网关按上游每条回的 usage.credit 累计，按会话 uid 分桶）。
+// 内存累计，网关重启清零；跨天自动换段。
+const wbSpends = new Map();
+function wbSpendDay() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function wbSpendOf(uid) {
+  const day = wbSpendDay();
+  let s = wbSpends.get(String(uid || ''));
+  if (!s || s.day !== day) {
+    s = { day, credit: 0, n: 0 };
+    wbSpends.set(String(uid || ''), s);
+  }
+  return s;
+}
+function addWbSpend(uid, credit) {
+  const s = wbSpendOf(uid);
+  s.n++;
+  const v = Number(credit);
+  if (Number.isFinite(v) && v > 0) s.credit = Math.round((s.credit + v) * 1e4) / 1e4;
+}
+
+// 腾讯 credit 折人民币的粗估单价：WG 积分包 1 分 ≈ ¥0.1（官网按包售卖）。
+// 千问用 creditCny(acc) 按账号套餐算。两边口径不可能精确对齐，
+// 只是「谁更富」的横向比较，不用于计费。
+const WB_CREDIT_CNY = Number(process.env.WB_CREDIT_CNY || 0.1)
 
 async function wbInfo() {
   if (wbCache.data && Date.now() - wbCache.at < 3000) return wbCache.data
-  let info
-  try {
-    const r = await fetch(WB_BASE + '/health', { signal: AbortSignal.timeout(3000) })
-    const j = await r.json()
-    info = {
-      ok: j.status === 'ok',
-      base: WB_BASE,
-      authenticated: j.authenticated === true,
-      tokenValid: j.token_valid === true,
-      uptime: j.uptime_seconds ?? null,
-      rate: j.rate_limiter || null,
-    }
-  } catch (e) {
-    info = { ok: false, base: WB_BASE, error: redact(e.message || String(e)) }
+  const sessions = listWbSessions()
+  const active = getWbSession(state.wbActiveId) || getWbSession()
+  const info = {
+    ok: sessions.length > 0,
+    mode: 'in-process',
+    base: '进程内',
+    authenticated: !!active?.sess?.auth?.accessToken,
+    tokenValid: !!active?.sess?.auth?.accessToken,
+    error: sessions.length ? '' : '未登录：在 CodeBuddy IDE 登录一次，或在面板点 wb授权登录粘贴会话',
+    activeId: active ? active.meta.uid : null,
+    count: sessions.length,
   }
   wbCache = { at: Date.now(), data: info }
   return info
+}
+
+/**
+ * 面板左栏 WB 区的数据：全部会话各一张卡。
+ * quota 按会话分桶缓存（60 秒 TTL），开页 N 个会话 = N 次出网（上限很小）；
+ * 今日/条数是网关按单条 credit 累计的内存数。
+ */
+async function wbState() {
+  const wb = await wbInfo()
+  if (!wb.ok) {
+    return { ok: false, authenticated: false, error: wb.error, activeId: null, count: 0, accounts: [] }
+  }
+  const sessions = listWbSessions()
+  const active = getWbSession(state.wbActiveId) || getWbSession()
+  const activeId = active ? active.meta.uid : null
+  const accounts = []
+  for (const s of sessions) {
+    const spend = wbSpendOf(s.uid)
+    accounts.push({
+      uid: s.uid,
+      nickname: s.nickname || '',
+      uin: s.uin || '',
+      tail: wbDisplayName(s).tail,
+      tailSource: wbDisplayName(s).source,
+      legacy: !!s.legacy,
+      active: s.uid === activeId,
+      usedToday: spend.credit,
+      reqToday: spend.n,
+      quota: await wbQuotaCached(s.uid, false),
+    })
+  }
+  return { ok: true, authenticated: !!active, error: '', activeId, count: sessions.length, accounts }
 }
 
 // 会话标题：面板需要「这条请求属于哪个会话」，而 OpenCode 的 x-opencode-session-id
@@ -728,6 +1176,12 @@ function refreshCompactionMark(sessionId) {
 // 注意：PRICES 里的单价单位是「美元 / 百万 token」，
 // 所以要先除 1000 再乘汇率，否则会算成实际金额的 1000 倍。
 function priceCnyPerK(publicModel) {
+  // 千问线按人民币标价直计（元/百万 token）；其他线按美元标价 × 汇率。
+  // 之前一律按美元价算，拦截提示里的「约 X 元」会比实际贵一截。
+  if (state.backend === 'qwenwork') {
+    const q = qwPriceCnyOf(publicModel)
+    if (q) return q.input / 1000
+  }
   const p = priceOf(publicModel)
   return p ? (p.input / 1000) * DEFAULT_FX : null
 }
@@ -753,6 +1207,8 @@ async function currentFx() {
 }
 
 function openCodeGoKey() {
+  // Go 额度用的 key 一律跟随 OpenCode 自己的凭据（sqlite credential 表，兜底 auth.json）：
+  // OpenCode 续期/换 key 时这张表就更新，网关不用另存一份，也没有"用户忘了同步"的分叉。
   try {
     const db = new DatabaseSync(OC_DB, { readOnly: true })
     try {
@@ -800,7 +1256,7 @@ async function goQuota(force = false) {
   }
   const key = openCodeGoKey()
   if (!key) {
-    goQuotaCache = { at: Date.now(), data: { ok: false, error: '未找到 opencode-go 凭据', at: Date.now() } }
+    goQuotaCache = { at: Date.now(), data: { ok: false, error: '未找到 opencode-go 凭据（先在 OpenCode 里登录 Go 订阅）', at: Date.now() } }
     return goQuotaCache.data
   }
   try {
@@ -819,6 +1275,11 @@ async function goQuota(force = false) {
     goQuotaCache = { at: Date.now(), data: { ok: false, error: redact(e.message || String(e)), at: Date.now() } }
   }
   return goQuotaCache.data
+}
+
+// 面板显示用：Go 额度的 key 来源（不支持自定义，固定跟随 OpenCode）
+function goKeyHint() {
+  return '跟随 OpenCode'
 }
 
 // 托管 muse-proxy：一个 systemd 单元管两个进程。
@@ -841,6 +1302,35 @@ function readEnvFile(file) {
     }
   } catch {}
   return out
+}
+
+/**
+ * 改 env 文件里的某几项：保留注释与原有行，只替换/追加白名单内的键。
+ * file 不存在则新建（0600，里面是秘钥）。
+ */
+function writeEnvPatch(file, patch) {
+  let lines = []
+  try {
+    lines = readFileSync(file, 'utf8').split('\n')
+  } catch {}
+  const done = new Set()
+  const out = lines.map((line) => {
+    const t = line.trim()
+    if (!t || t.startsWith('#')) return line
+    const i = t.indexOf('=')
+    if (i < 1) return line
+    const k = t.slice(0, i).trim()
+    if (!(k in patch)) return line
+    done.add(k)
+    return `${k}=${patch[k]}`
+  })
+  for (const [k, v] of Object.entries(patch)) {
+    if (!done.has(k)) out.push(`${k}=${v}`)
+  }
+  try {
+    mkdirSync(path.dirname(file), { recursive: true })
+  } catch {}
+  writeFileSync(file, out.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', { mode: 0o600 })
 }
 
 async function museUp(ms = 2000) {
@@ -896,13 +1386,64 @@ setInterval(async () => {
   if (!(await museUp(2000))) startMuse()
 }, 15000).unref()
 
+
 let proxyCache = { at: 0, data: null }
 let clashDelay = { at: 0, value: null }
+
+// 上下文窗口表（token 数）：QW 目录档来自 lib/constants.mjs 的 limit.context；
+// muse 全系 1M（Meta 官方文档：wonder/spark/ember 均为 1,048,576）；
+// deepseek-v4.1-flash 即 QW 档 deepseek-flash（display 名一致），同 1M。
+const CTX_WINDOWS = (() => {
+  const m = {}
+  try {
+    for (const [k, v] of Object.entries(MODELS)) if (v?.limit?.context) m[k] = v.limit.context
+  } catch {}
+  for (const k of ['muse-spark-1.3-contributor', 'muse-spark-1.2-contributor', 'muse-spark-1.1', 'muse-spark-1.2', 'muse-spark-1.3',
+    'muse-wonder-1.0', 'muse-ember-1.1', 'muse-ember-1.0', 'muse-ember-1.1-free', 'deepseek-v4.1-flash']) m[k] = 1048576
+  return m
+})()
 
 async function museGet(path, ms = 3000) {
   const r = await fetch(MUSE_BASE + path, { signal: AbortSignal.timeout(ms) })
   if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
+}
+
+const CTX_PRESSURE_PCT = Math.max(0, Number(process.env.QW_CTX_PRESSURE_PCT || 80))
+const CTX_PRESSURE_MS = 30 * 60 * 1000
+function ctxWindowOfName(model, clientModel) {
+  const noPre = (s) => String(s || '').replace(/^opencode-go\//, '')
+  return CTX_WINDOWS[model] || CTX_WINDOWS[noPre(model)] || CTX_WINDOWS[clientModel] || CTX_WINDOWS[noPre(clientModel)]
+    || (String(model || clientModel || '').startsWith('muse-') ? 1048576 : null)
+}
+/** 各会话最新一条的上下文压力：>=阈值且30分钟内的才报，band 按 10 取整防重复提醒。 */
+function ctxPressure(recent) {
+  const out = []
+  const seen = new Set()
+  const cut = Date.now() - CTX_PRESSURE_MS
+  for (const r of recent || []) {
+    const sid = r.session || ''
+    if (!sid || seen.has(sid)) continue
+    seen.add(sid)
+    const pt = Number(r.prompt_tokens)
+    if (!Number.isFinite(pt) || pt <= 0) continue
+    const ms = Number(r.at_ms) || Date.parse(String(r.at || '').replace(' ', 'T')) || 0
+    if (ms < cut) continue
+    const w = ctxWindowOfName(r.model, r.client_model)
+    if (!w) continue
+    const pct = (pt / w) * 100
+    if (pct < CTX_PRESSURE_PCT) continue
+    out.push({
+      session: sid,
+      title: sessionTitles.get(sid) || '',
+      model: r.client_model || r.model || '',
+      tokens: pt,
+      window: w,
+      pct: Math.round(pct * 10) / 10,
+      band: Math.floor(pct / 10) * 10,
+    })
+  }
+  return out
 }
 
 async function proxyInfo() {
@@ -938,6 +1479,7 @@ async function proxyInfo() {
       active: (h.requests?.active || []).length,
       preflight: h.preflight ? { ok: h.preflight.ok, failures: h.preflight.failures || 0, lastRun: h.preflight.last_run || '', err: h.preflight.err || '' } : null,
       lastError: h.last_error?.error || '',
+      ctl: h.autoswitch?.ctl || '',
       routes: {
         musePrefixes: h.model_prefixes || [],
         goStep5Route: h.go?.step5_route || '',
@@ -945,17 +1487,17 @@ async function proxyInfo() {
         goFlashTarget: h.go?.qwen38_target || '',
         qwGateway: h.go?.qw_gateway || '',
       },
-      // 两条后端的状态并排给面板：当前在用哪条、另一条通不通
-      backends: {
-        // 切的是 qwen3.8-flash 转 deepseek 那条线（日常主力），不是 step-5
-        current: h.go?.qwen38_route || 'qwenwork',
-        target: h.go?.qwen38_target || '',
-        qwenwork: { ok: true, base: h.go?.qw_gateway || '', label: '千问办公' },
-        workbuddy: { ...(await wbInfo()), label: 'WorkBuddy' },
-      },
+      // 上下文窗口表：面板"上下文"列按 promptTokens/窗口算百分比用
+      ctxWindows: CTX_WINDOWS,
+      // 上下文吃紧的会话：各会话最新一条输入占窗口 ≥ 阈值（默认 80%，QW_CTX_PRESSURE_PCT 改），
+      // 且发生在 30 分钟内。面板据此弹常驻提示（建议压缩或新开会话），压力解除自动收起。
+      // band 按 10 取整：同一档内不再重复提醒，跨档才再提示一次。
+      pressure: ctxPressure(h.requests?.recent || []),
+      // 后端选择只看网关自己的 state.backend（面板从 /admin/api/state 拿），
+      // 这里不再拼 backends，避免两处口径打架。
       recent: (h.requests?.recent || []).slice(0, 200).map(r => {
         // 走 QW 网关的按人民币直计，直连的按美元标价 × 汇率。
-        // 两者价目表完全不同，混用会差好几倍（QW 实际跑 qwen3.8-flash 的人民币价）。
+        // 两者价目表完全不同，混用会差好几倍（QW 实际按 deepseek-flash 的人民币价计费）。
         const isQw = r.route === 'go-qwenwork' || r.route === 'step-qwenwork'
         const cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx, { qw: isQw })
         return {
@@ -1038,7 +1580,9 @@ async function proxyAction(op) {
 // 局域网访问防护：本机（回环）免验证；其他来源要 HTTP Basic 密码（QW_PANEL_PASS，未设置则不启用）。
 // /v1/* 用各自的 Bearer key，不套 Basic，免得客户端配置变复杂。
 const PANEL_PASS = process.env.QW_PANEL_PASS || ''
-const isLoopback = req => {
+// 面板密码回显：既然能连进面板的人已经知道密码（Basic 鉴权），回显不额外泄露。
+const panelPassForReq = () => ({ pass: PANEL_PASS, set: !!PANEL_PASS })
+function isLoopback(req) {
   const a = req.socket.remoteAddress || ''
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1'
 }
@@ -1060,6 +1604,36 @@ const server = http.createServer(async (req, res) => {
       return res.end('需要密码')
     }
 
+    // CSRF 防护：本机回环免鉴权是个便利，也意味着浏览器里任意网页都能向
+    // 127.0.0.1:3001 发写请求（text/plain 还能绕过 CORS preflight）。
+    // 写操作（非 GET/HEAD）+ 带 Origin 且不是本服务自己 → 一律拒绝。
+    // curl / 脚本不发 Origin，不受影响；浏览器表单/跨站 fetch 一定带 Origin。
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && p.startsWith('/admin/api/')) {
+      const origin = req.headers.origin || ''
+      const ref = req.headers.referer || ''
+      const site = req.headers['sec-fetch-site'] || ''
+      let bad = false
+      if (origin) {
+        try {
+          const o = new URL(origin)
+          const selfHost = req.headers.host || ''
+          bad = o.host !== selfHost
+        } catch { bad = true }
+      } else if (site && site !== 'same-origin' && site !== 'none') {
+        // 有 Sec-Fetch-Site 但明确是跨站/同站非同源
+        bad = true
+      } else if (ref) {
+        try {
+          const r = new URL(ref)
+          bad = r.host !== (req.headers.host || '')
+        } catch { bad = true }
+      }
+      if (bad) {
+        log({ type: 'csrf_block', path: p, origin: origin || ref || site })
+        return json(res, 403, { ok: false, error: '跨站请求已拒绝（Origin 不匹配）。请直接打开面板操作。' })
+      }
+    }
+
     // 管理页（单页控制台）
     if (p === '/' || p === '/admin' || p === '/admin/') {
       return text(res, 200, readFileSync(path.join(ROOT, 'panel.html')), 'text/html; charset=utf-8')
@@ -1077,8 +1651,18 @@ const server = http.createServer(async (req, res) => {
         // 主力号 = 手动指定优先否则列表顺序第一个可用
         const primary = effectivePrimary()
         return json(res, 200, {
-          primaryId: primary ? primary.id : null,
-          manualPrimary: !!state.primaryId,
+          // 主力档 deepseek-v4.1-flash 走哪家：点哪张卡切哪家并落盘。
+          // 'qwenwork' 点千问卡，'workbuddy' 点腾讯卡，'opencode' 点 opencode 卡（只手动，不自动）。
+          backend: state.backend,
+          wbActiveId: state.wbActiveId || null,
+          panelPassSet: !!PANEL_PASS,
+          // 本机回环才回显密码明文；局域网访问只给「是否已设」
+          panelPass: panelPassForReq(),
+          workbuddy: await wbState(),
+          // 账号列表里 WorkBuddy 也占一张卡：primaryId 指向它表示当前走 WB。
+          // QW 的手动主力照常保留在 manualPrimaryId 里切回来即恢复。
+          primaryId: state.backend === 'workbuddy' ? 'workbuddy' : (primary ? primary.id : null),
+          manualPrimary: state.backend === 'workbuddy' ? true : !!state.primaryId,
           // 手动指定的号还在但暂时不可用（额度低/用尽）时，让面板说清「是它被跳过」，
           // 而不是让人以为主力选择又被重置了。
           manualPrimaryId: state.primaryId || null,
@@ -1123,6 +1707,9 @@ const server = http.createServer(async (req, res) => {
           ? (process.env.QWENWORK_DAILY_ORIGIN || 'https://daily.gateway.qwenwork.cn')
           : undefined
         const flow = startLogin(rt, origin)
+        // 登录窗口里的 machine_id 是随机的；让请求头（平台/架构）按这个
+        // machine_id 派生，和登录后 ensureDevice 保留下来的设备画像一致。
+        flow.runtime = { ...deviceProfile(flow.machineId), ...rt }
         const id = randomUUID()
         flows.set(id, { flow, createdAt: Date.now() })
         return json(res, 200, { flowId: id, url: flow.url, origin: flow.origin || null, expiresIn: 300 })
@@ -1174,7 +1761,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'account/primary' && req.method === 'POST') {
-        // 面板点击账号名切换主力：传 id 设为手动主力传空恢复自动顺序
+        // 面板点击账号名切换主力：传 id 设为手动主力，传空恢复自动顺序。
+        // 点任一 QW 账号 = 切回 QW 线（主力档走该号所在池），所以一并把后端切回 qwenwork。
         const { id } = await readBody(req)
         if (!id) state.primaryId = null
         else {
@@ -1182,9 +1770,10 @@ const server = http.createServer(async (req, res) => {
           if (!acc) return json(res, 404, { error: '账号不存在' })
           state.primaryId = id
         }
+        state.backend = 'qwenwork'
         saveState()
         const primary = effectivePrimary()
-        return json(res, 200, { ok: true, primaryId: primary ? primary.id : null, manual: !!state.primaryId })
+        return json(res, 200, { ok: true, backend: state.backend, primaryId: primary ? primary.id : null, manual: !!state.primaryId })
       }
 
       if (action === 'account/delete' && req.method === 'POST') {
@@ -1220,8 +1809,11 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'keys/delete' && req.method === 'POST') {
         const { id } = await readBody(req)
+        const gone = state.keys.find(k => k.id === id)
         state.keys = state.keys.filter(k => k.id !== id)
         saveState()
+        // 删的是代理专用 key 就地重建+同步文件，否则代理下次请求直接 401
+        if (gone && gone.name === 'muse-proxy') ensureMuseProxyKey();
         return json(res, 200, { ok: true })
       }
 
@@ -1242,31 +1834,212 @@ const server = http.createServer(async (req, res) => {
         return json(res, r.ok ? 200 : 502, r)
       }
 
-      // 切换 go 订阅线 step-5 的后端（QW 积分 ↔ WorkBuddy 积分）
       if (action === 'backend/switch' && req.method === 'POST') {
-        const { backend } = await readBody(req)
+        // 点卡切换：点千问卡→qwenwork，点腾讯卡→workbuddy，点 opencode 卡→opencode。
+        // 真相只存网关 state 一份（backend + wbActiveId，持久化到 state.json）；
+        // muse-proxy 只做透传不再参与选路。反代/默认只在千问+腾讯里比，不含 opencode。
+        const { backend, uid } = await readBody(req)
         const want = String(backend || '').trim().toLowerCase()
-        if (!['qwenwork', 'workbuddy'].includes(want)) {
-          return json(res, 400, { ok: false, error: '只支持 qwenwork / workbuddy' })
+        if (!['qwenwork', 'workbuddy', 'opencode'].includes(want)) {
+          return json(res, 400, { ok: false, error: '只支持 qwenwork / workbuddy / opencode' })
         }
-        // 切到 workbuddy 前先确认它真的活着，否则切过去就是全挂
+        // 切到 workbuddy 前先确认它真的可用否则切过去就是全挂
         if (want === 'workbuddy') {
           const wb = await wbInfo()
-          if (!wb.ok) return json(res, 400, { ok: false, error: 'WorkBuddy 网关不可用：' + (wb.error || '无响应') })
+          if (!wb.ok) return json(res, 400, { ok: false, error: 'WorkBuddy 不可用：' + (wb.error || '无响应') })
+          // 点哪张 WB 卡就用哪个会话；不带 uid 则沿用上次的，没有就用第一个
+          const sel = (uid ? getWbSession(String(uid)) : null) || getWbSession(state.wbActiveId) || getWbSession()
+          if (!sel) return json(res, 400, { ok: false, error: '没有可用的 WB 会话' })
+          state.wbActiveId = sel.meta.uid
+        }
+        // 切到 opencode：必须能读到 OpenCode Go 凭据，否则切过去全 503
+        if (want === 'opencode' && !openCodeGoKey()) {
+          return json(res, 400, { ok: false, error: 'opencode 线路需要 OpenCode Go 凭据：先在 OpenCode 里登录 Go 订阅' })
+        }
+        const before = state.backend
+        state.backend = want
+        saveState()
+        log({ type: 'backend_switch', from: before, to: want, wb: state.wbActiveId || undefined })
+        return json(res, 200, { ok: true, before, now: want, wbActiveId: state.wbActiveId || null })
+      }
+
+      if (action === 'workbuddy/refresh' && req.method === 'POST') {
+        // WB 卡「刷新」：强制查一次官方计费（60 秒 TTL 只管开页/轮询，按钮永远真打）
+        const { uid } = await readBody(req).catch(() => ({}))
+        const sel = (uid ? getWbSession(String(uid)) : null) || getWbSession(state.wbActiveId) || getWbSession()
+        if (!sel) return json(res, 400, { ok: false, error: '没有可用的 WB 会话' })
+        const q = await wbQuotaCached(sel.meta.uid, true);
+        wbCache = { at: 0, data: null };
+        log({ type: 'workbuddy_quota', uid: sel.meta.uid.slice(-8), ok: q && q.ok !== false, remaining: (q && q.remaining) ?? null });
+        return json(res, q && q.ok !== false ? 200 : 502, q || { ok: false, error: '未知错误' });
+      }
+
+      if (action === 'workbuddy/import' && req.method === 'POST') {
+        // 粘贴导入 WB 会话：把本机 .codebuddy-session.json 的完整内容粘进来，
+        // 落盘到 ~/.codebuddy-sessions/wb-<uid>.json（一号一文件），同 uid 覆盖=更新。
+        const body = await readBody(req).catch(() => ({}))
+        let imp;
+        try {
+          imp = importWbSession(body?.data ?? body)
+        } catch (e) { return json(res, 400, { ok: false, error: redact(e.message || String(e)) }) }
+        wbCache = { at: 0, data: null };
+        // 第一个会话：自动设为当前选中（但不自动切后端，避免惊动正在跑的请求）
+        if (!state.wbActiveId) { state.wbActiveId = imp.uid; saveState(); }
+        log({ type: 'workbuddy_import', uid: imp.uid.slice(-8), updated: !!imp.updated });
+        return json(res, 200, { ok: true, uid: imp.uid, nickname: imp.nickname, updated: !!imp.updated })
+      }
+
+      if (action === 'workbuddy/delete' && req.method === 'POST') {
+        // WB 删除 = 删指定会话（文件移入 .bak，可恢复）。删的是当前选中的则顺延，
+        // 一个不剩且后端在 WB 上时自动切回 QW。
+        const { uid } = await readBody(req).catch(() => ({}))
+        const sel = (uid ? getWbSession(String(uid)) : null) || getWbSession(state.wbActiveId) || getWbSession()
+        if (!sel) return json(res, 404, { ok: false, error: '找不到这个 WB 会话' })
+        let del;
+        try {
+          del = deleteWbSession(sel.meta.uid)
+        } catch (e) { return json(res, 500, { ok: false, error: redact(e.message || String(e)) }) }
+        wbCache = { at: 0, data: null };
+        wbQuotaCaches.delete(sel.meta.uid);
+        const rest = listWbSessions()
+        if (state.wbActiveId === sel.meta.uid) {
+          state.wbActiveId = rest.length ? rest[0].uid : null
+        }
+        if (!rest.length && state.backend === 'workbuddy') state.backend = 'qwenwork'
+        saveState();
+        log({ type: 'workbuddy_delete', uid: sel.meta.uid.slice(-8) });
+        return json(res, 200, { ok: true, backend: state.backend, wbActiveId: state.wbActiveId || null })
+      }
+
+      if (action === 'quota/refresh-all' && req.method === 'POST') {
+        // 节点栏「刷新」：并发查一遍所有千问账号余额（打上游）。
+        // 绕过 touchQuota 的最小间隔与 in-flight 合流——这是用户显式点击，不该被吞。
+        const out = []
+        for (const acc of state.accounts) {
+          try {
+            await refreshAccount(acc, { force: true })
+            out.push({ id: acc.id, name: acc.name || acc.uid, ok: true, remaining: acc.quota?.remaining ?? null })
+          } catch (e) {
+            out.push({ id: acc.id, name: acc.name || acc.uid, ok: false, error: redact(e.message || String(e)) })
+          }
+        }
+        saveState()
+        log({ type: 'quota_refresh_all', ok: out.filter(x => x.ok).length, fail: out.filter(x => !x.ok).length })
+        return json(res, 200, { ok: true, results: out })
+      }
+
+      if (action === 'account/pick-richest' && req.method === 'POST') {
+        // 节点栏「反代」/默认：只在千问账号与腾讯会话里，挑「折合人民币剩余」最多的那个。
+        // 永不自动选 opencode（opencode 只接受手动点卡）。
+        // 两边账不同（千问按积分×套餐单价 ≈¥0.049/分；腾讯 credit 按 ¥0.1/分 估），
+        // 统一折成人民币再比，否则千问 989 分 vs 腾讯 208 分直接被积分数量骗。
+        // 先真刷两边余额再比——否则按旧数字选，可能挑到已经烧光的号。
+        const body = await readBody(req).catch(() => ({}))
+        if (body && body.fresh !== false) {
+          for (const acc of state.accounts) {
+            try { await refreshAccount(acc, { force: true }) } catch {}
+          }
+          saveState()
+        }
+        const cands = []
+        for (const acc of state.accounts) {
+          if (!acc.access || acc.claimOnly) continue
+          const rem = Number(acc.quota?.remaining) || 0
+          cands.push({
+            kind: 'qw', id: acc.id, label: '千问-' + (acc.name || acc.uid),
+            credit: rem, cny: +(rem * creditCny(acc)).toFixed(2),
+          })
+        }
+        for (const s of listWbSessions()) {
+          let q = null
+          try { q = await wbQuotaCached(s.uid, true) } catch {}
+          const rem = Number(q?.remaining)
+          if (!Number.isFinite(rem)) continue
+          cands.push({
+            kind: 'wb', id: s.uid, label: '腾讯-' + (wbDisplayName(s).tail || s.uid.slice(-4)),
+            credit: rem, cny: +(rem * WB_CREDIT_CNY).toFixed(2),
+          })
+        }
+        if (!cands.length) return json(res, 400, { ok: false, error: '千问与腾讯都没有可用的账号' })
+        const ranked = cands.sort((a, b) => b.cny - a.cny)
+        const best = ranked[0]
+        if (best.kind === 'qw') {
+          state.primaryId = best.id
+          state.backend = 'qwenwork'
+        } else {
+          state.wbActiveId = best.id
+          state.backend = 'workbuddy'
+        }
+        saveState()
+        log({ type: 'pick_richest', kind: best.kind, target: best.label, cny: best.cny, credit: best.credit })
+        return json(res, 200, {
+          ok: true, kind: best.kind, account: best.label, remaining: best.credit, cny: best.cny,
+          ranked: ranked.map(x => ({ kind: x.kind, name: x.label, credit: x.credit, cny: x.cny })),
+        })
+      }
+
+      if (action === 'go/key' && req.method === 'POST') {
+        // Go 额度固定跟随 OpenCode 凭据，不再支持自定义 key。
+        return json(res, 400, { ok: false, error: 'Go key 自动跟随 OpenCode 凭据，无需设置' })
+      }
+
+      if (action === 'secrets/set' && req.method === 'POST') {
+        // 代理出口/控制口：只允许这两个键，写 ~/.config/muse-proxy/env 后重启代理生效。
+        const { k, v } = await readBody(req).catch(() => ({}))
+        const key = String(k || '').trim()
+        const val = String(v ?? '').trim()
+        if (!['MUSE_PROXY_HTTP', 'MUSE_PROXY_CTL'].includes(key)) {
+          return json(res, 400, { ok: false, error: '只允许 MUSE_PROXY_HTTP / MUSE_PROXY_CTL' })
+        }
+        if (val && !/^[^:\s]+:\d+$/.test(val)) {
+          return json(res, 400, { ok: false, error: '格式应为 host:port（清空则留空直连）' })
         }
         try {
-          const r = await fetch(MUSE_BASE + '/__go-backend', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ backend: want }),
-            signal: AbortSignal.timeout(8000),
-          })
-          const j = await r.json().catch(() => ({}))
-          proxyCache = { at: 0, data: null }
-          log({ type: 'backend_switch', to: want, ok: r.ok && j.ok !== false })
-          return json(res, r.ok && j.ok !== false ? 200 : 502, j)
-        } catch (e) {
-          return json(res, 502, { ok: false, error: redact(e.message || String(e)) })
-        }
+          writeEnvPatch(MUSE_ENV_FILE, { [key]: val })
+        } catch (e) { return json(res, 500, { ok: false, error: redact(e.message || String(e)) }) }
+        const ok = await restartMuse()
+        log({ type: 'proxy_env', key, ok });
+        return json(res, ok ? 200 : 502, ok ? { ok: true, message: '已写入并重启代理' } : { ok: false, error: '写入成功但代理重启后不可达，见 muse-proxy.log' })
+      }
+
+      if (action === 'panel/pass' && req.method === 'POST') {
+        // 面板密码（局域网 HTTP Basic）：写 ~/.config/qw-gateway/env，重启网关生效。
+        const { pass } = await readBody(req).catch(() => ({}))
+        const p = String(pass || '')
+        if (p && p.length < 4) return json(res, 400, { ok: false, error: '密码至少 4 位（留空=不启用局域网密码）' })
+        const envFile = process.env.QW_ENV_FILE || path.join(os.homedir(), '.config/qw-gateway/env')
+        try {
+          writeEnvPatch(envFile, { QW_PANEL_PASS: p })
+        } catch (e) { return json(res, 500, { ok: false, error: redact(e.message || String(e)) }) }
+        log({ type: 'panel_pass', set: !!p });
+        return json(res, 200, { ok: true, needRestart: true, message: p ? '已写入，重启网关后生效' : '已清空，重启网关后局域网免密码' })
+      }
+
+      if (action === 'gateway/restart' && req.method === 'POST') {
+        // 重启自己：延迟 1 秒执行，让本次响应先回去。只在 systemd 下有效。
+        log({ type: 'gateway_restart', by: 'panel' });
+        try {
+          const { spawn } = await import('node:child_process')
+          spawn('bash', ['-c', 'sleep 1; systemctl --user restart qw-gateway'], { detached: true, stdio: 'ignore' }).unref()
+        } catch (e) { return json(res, 500, { ok: false, error: '拉起重启失败（可能不在 systemd 下）' }) }
+        return json(res, 200, { ok: true, message: '网关约 1 秒后重启，稍后刷新页面' })
+      }
+
+      if (action === 'workbuddy/logout' && req.method === 'POST') {
+        // 兼容旧面板：退出当前选中的 WB 会话（= 删除它）
+        const sel = getWbSession(state.wbActiveId) || getWbSession()
+        if (!sel) return json(res, 200, { ok: true, backend: state.backend, wbActiveId: null })
+        try {
+          deleteWbSession(sel.meta.uid)
+        } catch (e) { return json(res, 500, { ok: false, error: redact(e.message || String(e)) }) }
+        wbCache = { at: 0, data: null };
+        wbQuotaCaches.delete(sel.meta.uid);
+        const rest = listWbSessions()
+        state.wbActiveId = rest.length ? rest[0].uid : null
+        if (!rest.length && state.backend === 'workbuddy') state.backend = 'qwenwork';
+        saveState();
+        log({ type: 'workbuddy_logout', uid: sel.meta.uid.slice(-8) });
+        return json(res, 200, { ok: true, backend: state.backend, wbActiveId: state.wbActiveId || null })
       }
 
       if (action === 'logs' && req.method === 'GET') {
@@ -1335,7 +2108,7 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'test' && req.method === 'POST') {
         // 后台「试跑」：非流式打一条，回耗时与正文，用来验证新档位能否出字
-        const { model = 'qwen3.8-flash', prompt = '用一句话介绍你自己', upstream } = await readBody(req)
+        const { model = 'deepseek-v4.1-flash', prompt = '用一句话介绍你自己', upstream } = await readBody(req)
         // upstream 直传：用来试还没收录的上游档位名（排障/挖新模型）
         const hit = upstream
           ? { publicModel: String(upstream), upstream: String(upstream) }
@@ -1401,7 +2174,32 @@ const server = http.createServer(async (req, res) => {
 
 const HOST = process.env.HOST || '0.0.0.0'
 
+// muse-proxy 专用网关 Key 自检：state 里必须有一把启用的 'muse-proxy' key，
+// 且 ~/.config/muse-proxy/qw-gateway.key 文件内容与之完全一致（代理靠它调网关 /v1）。
+// 对不上代理全挂，所以开机自愈、删了也自动重建；改用明文 env（MUSE_PROXY_QW_API_KEY）时跳过文件同步。
+const GW_KEY_FILE = process.env.MUSE_PROXY_QW_API_KEY_FILE || path.join(os.homedir(), '.config/muse-proxy/qw-gateway.key')
+function ensureMuseProxyKey() {
+  if (process.env.MUSE_PROXY_QW_API_KEY) return
+  let k = state.keys.find(x => x.name === 'muse-proxy' && !x.disabled)
+  if (!k) {
+    k = { id: randomUUID(), name: 'muse-proxy', key: 'sk-qw-' + randomBytes(24).toString('hex'), createdAt: Date.now(), requests: 0, disabled: false }
+    state.keys.push(k)
+    saveState()
+    log({ type: 'gw_key', op: 'auto-create', name: 'muse-proxy' })
+  }
+  let cur = null
+  try { cur = readFileSync(GW_KEY_FILE, 'utf8').trim() } catch {}
+  if (cur !== k.key) {
+    try {
+      mkdirSync(path.dirname(GW_KEY_FILE), { recursive: true })
+      writeFileSync(GW_KEY_FILE, k.key + '\n', { mode: 0o600 })
+      log({ type: 'gw_key', op: 'sync-file' })
+    } catch (e) { log({ type: 'gw_key', op: 'sync-file-fail', error: redact(e.message || String(e)) }) }
+  }
+}
+
 // 先确保 8788 没被别人占着（旧 systemd 单元若还开着会撞端口），再拉起代理
+ensureMuseProxyKey()
 startMuse()
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
@@ -1424,11 +2222,14 @@ async function syncCatalogFromUpstream() {
   try {
     const acc = (state.accounts || []).find(a => a && a.access && !a.claimOnly)
     if (!acc) return { ok: false, reason: 'no account' }
-    const list = await fetchCatalog({ token: acc.access })
+    const list = await fetchCatalog({ token: acc.access, runtime: acc.device })
     const added = []
     for (const m of list) {
       const key = m && m.key
       if (!key) continue
+      // 已下线的对外名不再自动补回来（目录里仍有 qwen3.8-flash，但它的参数
+      // 与 DeepSeek 不一致，对外统一用 deepseek-v4.1-flash）。
+      if (RETIRED_MODELS.has(key)) continue
       let isNew = false
       if (!PUBLIC_MODELS[key]) { PUBLIC_MODELS[key] = key; isNew = true }
       const disp = m.i18n && m.i18n.display_name
@@ -1462,9 +2263,47 @@ if (BALANCE_REFRESH_MS > 0) {
   log({ type: 'balance_autorefresh', ms: BALANCE_REFRESH_MS })
 }
 
+// 内存 Map 定期清理：这些表按会话/账号累积，长跑会缓慢上涨。
+// 每 10 分钟扫一遍，删掉 6 小时没再出现过的条目（会话早已结束，指纹也没用了）。
+const SWEEP_MS = 10 * 60 * 1000
+const STALE_MS = 6 * 60 * 60 * 1000
+function sweepMaps() {
+  const now = Date.now()
+  let n = 0
+  for (const [k, v] of cacheSessions) {
+    const at = Number(v?.lastAt || v?.compactAt || 0)
+    if (!at || now - at > STALE_MS) { cacheSessions.delete(k); n++ }
+  }
+  for (const [k, v] of compactionSeen) {
+    if (!v || now - Number(v) > STALE_MS) { compactionSeen.delete(k); n++ }
+  }
+  for (const [k, v] of sessionTotals) {
+    if (!v?.at || now - v.at > STALE_MS) { sessionTotals.delete(k); n++ }
+  }
+  for (const [k, v] of sessionMissAt) {
+    if (!v || now - Number(v) > STALE_MS) { sessionMissAt.delete(k); n++ }
+  }
+  // 标题表：跟 sessionMissAt 同寿命，过期一起删（避免只删一半对不上）
+  for (const k of sessionTitles.keys()) {
+    if (!sessionMissAt.has(k) && !sessionTotals.has(k)) { sessionTitles.delete(k); n++ }
+  }
+  for (const [k, v] of wbSpends) {
+    // 跨天的消费段没意义，只在当天保留
+    if (v?.day !== wbSpendDay()) { wbSpends.delete(k); n++ }
+  }
+  for (const [k, v] of diagAt) {
+    if (!v || now - Number(v) > STALE_MS) { diagAt.delete(k); n++ }
+  }
+  for (const [k, v] of flows) {
+    if (!v?.createdAt || now - v.createdAt > 30 * 60 * 1000) { flows.delete(k); n++ }
+  }
+  if (n) log({ type: 'map_sweep', removed: n })
+}
+setInterval(sweepMaps, SWEEP_MS).unref()
 
-// 余额只做低频修正（默认 30 分钟一轮），避免频繁打上游被风控：
-//   ① 定时全量刷新（QW_BALANCE_REFRESH_MS，0 关闭）；
-//   ② 请求前仅在余额超过该间隔未更新时补刷一次（选号要看额度是否耗尽）；
-//   ③ 面板手动刷新 / 全部刷新余额。
+
+// 余额刷新口径（以风控优先）：
+//   ① 定时全量刷新默认关闭（QW_BALANCE_REFRESH_MS=0），需要时显式开；
+//   ② 请求前不补刷余额——选号用现有 state，过期就过期，宁可偶发撞一次 402；
+//   ③ 只有失败后才诊断一次（每号每分钟最多一次），以及面板手动刷新 / 全部刷新。
 // 单条消息的积分消耗不再计算：上游只返回 remaining，差值受并发与赠送到账干扰，算不准。

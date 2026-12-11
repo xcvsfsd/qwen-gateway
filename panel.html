@@ -133,18 +133,21 @@ td.dim{color:#6f6a5e}
 .card th.l,.card td.l{text-align:left}
 .card th.r,.card td.r{text-align:right;font-variant-numeric:tabular-nums}
 .card th.c,.card td.c{text-align:center}
-/* 卡片内列宽（时间/路由/模型/token/缓存/价格/首字/耗时/结果）*/
-/* 卡片里空间紧：时间只留时:分，结果用圆点，把宽度让给模型名 */
-.card col.c-time{width:9%}
-.card col.c-route{width:10%}
-.card col.c-model{width:17%}
-.card col.c-model2{width:17%}
-.card col.c-tok{width:9%}
-.card col.c-cache{width:9%}
-.card col.c-price{width:12%}
-.card col.c-ttft{width:8%}
-.card col.c-dur{width:7%}
-.card col.c-ok{width:2%}
+/* 卡片内列宽（时间/模型/上下文/缓存/价格/首字/耗时/结果）*/
+.card col.c-time{width:10%}
+.card col.c-model{width:30%}
+.card col.c-ctx{width:10%}
+.card col.c-cache{width:10%}
+.card col.c-price{width:14%}
+.card col.c-ttft{width:11%}
+.card col.c-dur{width:11%}
+.card col.c-ok{width:4%}
+/* 超阈值红色：上下文≥80%、缓存冷启动或命中过低、价格/首字/耗时超标、实际模型与会话模型不一致 */
+.rx{color:#e08a80;font-weight:700}
+.cny.hot{color:#e08a80;border-bottom:1px dashed #e08a80}
+.card .croute{flex:none}
+.card .cflow{color:#9a9484;font-size:11.5px;flex:none}
+.card .cflow b{color:#cfc7b5;font-weight:600;font-variant-numeric:tabular-nums}
 .card td.status{font-size:13px;line-height:1;padding:2px 0}
 /* 实扣分：走 QW 的才有，用偏冷的色和人民币区分开 */
 .credit{font-variant-numeric:tabular-nums;color:#8fb4d8;font-size:11px}
@@ -157,16 +160,25 @@ td.dim{color:#6f6a5e}
 .card .mono{font-size:11px}
 #addBox{display:none;background:#211f1b;border:1px dashed #4a4436;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px}
 #addBox a{color:#e8a87c}
+/* 左栏 compact：节点一行／每账号两行／opencode 三行，块间用分隔线 */
+.lsep{border:none;border-top:1px solid #2a2721;margin:8px -12px 8px}
+#nodeRow{display:flex;flex-direction:column;gap:5px;font-size:13px}
+#nodeRow .nline{display:flex;align-items:center;gap:6px;overflow:hidden}
+#nodeRow .nbtns{display:flex;gap:6px;flex-wrap:wrap}
+#nodeRow .nname{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.lacc{padding:6px 0}
+.lacc + .lacc{border-top:1px dashed #2e2b25}
+.lacc .l1{display:flex;align-items:center;gap:6px;font-size:13.5px}
+.lacc .lname{font-weight:700;cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:5px}
+.lacc .adot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
+.lacc .lname:hover{color:#e8a87c}
+.lacc .l1 .ops{margin-left:auto;display:flex;gap:6px;flex:none}
+.lacc .l2{font-size:12.5px;color:#9a9484;margin-top:3px}
+.lacc .l2 b{color:#e6e1d5;font-variant-numeric:tabular-nums;font-weight:700}
+.lacc.dead .lname{color:#8a8478}
+.go-win{margin-bottom:4px}
+.go-win:last-child{margin-bottom:0}
 .empty{text-align:center;color:#6b6558;padding:18px}
-/* 积分后端：一行一条，可点切换；当前那条高亮 */
-.bk{display:flex;align-items:center;gap:7px;padding:4px 9px;margin-bottom:4px;border:1px solid #35322a;border-radius:7px;background:#211f1b;font-size:12.5px;cursor:pointer}
-.bk:hover{border-color:#6b6250;background:#262320}
-.bk.on{border-color:#8a5a33;background:#2a2118;box-shadow:inset 3px 0 0 #d97b4f;cursor:default}
-.bk.dead{opacity:.55;cursor:not-allowed}
-.bkdot{width:8px;height:8px;border-radius:50%;flex:none}
-.bkname{color:#e6e1d5;font-weight:600}
-.bkextra{margin-left:auto;font-size:11px;white-space:nowrap}
-.bkhint{margin-top:2px;font-size:11px;color:#6f6a5e;line-height:1.4}
 .px-line{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;line-height:1.45}
 .px-line .v{color:#e6e1d5;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .px-routes{margin-top:3px;padding-top:4px;border-top:1px solid #2a2721;font-size:11.5px;line-height:1.55;color:#9a9484}
@@ -177,41 +189,43 @@ td.dim{color:#6f6a5e}
 .bar i{position:absolute;top:0;bottom:0;left:0;border-radius:4px}
 .bar b{position:absolute;top:-1px;bottom:-1px;width:2px;background:#e6e1d5;opacity:.8;border-radius:1px}
 @media(max-width:900px){.cols{grid-template-columns:1fr}}
+/* 独立弹框（密钥/授权管理专用，和右侧异常提示框分离）：居中遮罩 + 分组表单 */
+#modalWrap{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:200;display:none;align-items:flex-start;justify-content:center;padding:34px 14px;overflow-y:auto}
+#modal{background:#1e1c18;border:1px solid #4a4436;border-radius:12px;max-width:680px;width:100%;padding:12px 16px 14px;box-shadow:0 12px 44px rgba(0,0,0,.55)}
+#modal .mhead{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+#modal .mhead b{font-size:15px}
+#modal .msec{border-top:1px solid #2a2721;padding:8px 0 6px}
+#modal .msec:first-of-type{border-top:none}
+#modal .msec h3{font-size:13.5px;margin:0 0 6px;color:#e8a87c}
+#modal .msec .step{font-size:12.5px;color:#cfc7b5;line-height:1.6}
+#modal .mrow{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:12.5px}
+#modal .grow{flex:1;min-width:0}
+#modal textarea,#modal input[type=text],#modal input[type=password]{width:100%;box-sizing:border-box;background:#14120f;color:#e6e1d5;border:1px solid #3d392f;border-radius:6px;font-size:12px;padding:5px 8px}
+#modal textarea:focus,#modal input:focus{outline:none;border-color:#8a5a33}
+#modal .mstat{font-size:12px;color:#9a9484}
+#modal code{background:#14120f;padding:1px 5px;border-radius:4px;font-size:11.5px;word-break:break-all}
+#modal .newkeybox{background:#14120f;border:1px solid #8a5a33;border-radius:6px;padding:6px 8px;margin:6px 0;word-break:break-all}
 </style>
 </head>
 <body>
 <div class="wrap">
 <div id="addBox"></div>
 <div id="alerts"></div>
+<div id="modalWrap"><div id="modal">
+  <div class="mhead"><b id="modalTitle">管理</b><button class="sm" onclick="closeModal()">关闭</button></div>
+  <div id="modalBody"></div>
+</div></div>
 <div class="cols">
   <div class="col">
-  <div class="sec" id="sec-accounts">
-    <h2>账号 <button class="sm fr" id="accRefresh" onclick="manualRefresh('acc',this)" title="向千问办公查一次余额。为避免风控，不自动刷新">刷新余额</button></h2>
-    <div class="d"><span id="accSum">共 0 个账号</span><span id="modeHint"></span><span class="mut" id="accAge"></span></div>
-    <div id="accUse" class="accuse"></div>
+  <div class="sec" id="sec-left">
+    <div id="nodeRow"><span class="mut">加载中…</span></div>
+    <hr class="lsep">
     <div id="accList"><div class="empty">加载中…</div></div>
-    <div class="ops" style="margin-top:2px">
-      <button class="sm pri" onclick="addAccount()">授权登录</button>
-    </div>
-  </div>
-  <!-- 积分后端：QW 与 WorkBuddy 二选一，点击切换 go 订阅线 step-5 走哪家 -->
-  <div class="sec" id="sec-backend">
-    <h2>积分后端 <span class="tag" id="bkBadge">…</span></h2>
-    <div id="bkRows"><div class="empty">加载中…</div></div>
-  </div>
-  <div class="sec" id="sec-go">
-    <h2>OpenCode Go <span class="tag" id="goBadge">…</span> <button class="sm fr" id="goRefresh" onclick="manualRefresh('go',this)" title="向 opencode.ai 查一次订阅额度。为避免风控，不自动刷新">刷新</button></h2>
+    <hr class="lsep">
     <div id="goRows"><div class="empty">加载中…</div></div>
-  </div>
-  <div class="sec" id="sec-proxy">
-    <h2>模型代理 <span class="tag" id="pxBadge">…</span></h2>
-    <div class="px-line"><span class="mut">出口节点</span><span class="v" id="pxNode">—</span></div>
-    <div class="px-line"><span class="mut">延迟</span><span class="v" id="pxDelay">—</span></div>
-    <div class="px-line"><span class="mut">在途 / 探活失败</span><span class="v" id="pxActive">—</span></div>
-    <div class="px-routes" id="pxRoutes"></div>
-    <div class="ops" style="margin-top:6px">
-      <button class="sm" onclick="proxyAct('speedtest',this)">测速换最快</button>
-      <button class="sm" onclick="proxyAct('restart',this)">重启代理</button></div>
+    <hr class="lsep">
+    <div class="lacc"><div class="l1"><span class="lname" onclick="openKeysModal()">密钥与授权</span><span class="ops"><button class="sm" onclick="openKeysModal()">管理</button></span></div>
+    <div class="l2" id="keysSum">加载中…</div></div>
   </div>
   </div>
   <div class="sec" id="sec-logs">
@@ -420,6 +434,11 @@ function dropAlert(key){
 function syncAlerts(prefix, want){
   for(const k of [...ALERTS.keys()]) if(k.startsWith(prefix)&&!want.has(k)) dropAlert(k);
 }
+// 程序化关闭对话框（clearAlert 会同时清掉"已确认"记忆，重开即全新内容）
+function closeAlertBox(key){
+  const a=ALERTS.get(key);
+  if(a){a.el.remove();ALERTS.delete(key)}
+}
 // 手动刷新：这是唯一会打上游的入口（余额 / Go 额度）。
 // 按钮期间禁用并显示进度，成功/失败都给反馈，避免重复连点。
 const MANUAL_AT={acc:0, go:0};
@@ -459,10 +478,10 @@ async function manualRefresh(which, btn){
   }
 }
 // 显示「上次刷新 N 分钟前」：既然不自动刷，就得让人知道数有多旧
+// 左栏已精简（无年龄显示位）：只更新内存时间戳，标题提示里带年龄；元素缺失时直接跳过
 function renderRefreshAge(){
   const a=MANUAL_AT.acc, g=MANUAL_AT.go;
-  $('#accAge').textContent=a?` · ${ago(a)}刷新`:' · 未手动刷新';
-  // Go 的时间挂在徽章旁边更贴切，用一个独立小字
+  const accAge=$('#accAge'); if(accAge) accAge.textContent=a?` · ${ago(a)}刷新`:' · 未手动刷新';
   const badge=$('#goBadge');
   if(badge){
     let tip=badge.parentElement.querySelector('.go-age');
@@ -478,11 +497,20 @@ function renderRefreshAge(){
 
 // 三块并行加载，互不阻塞：某一块失败只影响它自己，不影响其他模块出数。
 // 每块各自上报失败（统一的弹框逻辑在 poll 里），不用一个 catch 吞掉。
-async function loadAll(){
-  await Promise.all([loadAccounts().catch(reportFail),loadProxy().catch(reportFail),loadGo().catch(reportFail)]);
+// goForce 只在开页/F5 时为 true：开页是用户手动动作，拉一次 Go 不算空转偷跑；
+// 之后 1 秒轮询与切回可见只碰本地代理（loadProxy），不再打上游。
+async function loadAll(goForce){
+  await Promise.all([loadAccounts().catch(reportFail),loadProxy().catch(reportFail),loadGo(!!goForce).catch(reportFail)]);
 }
 let ACC_SIG='';
 let USE_SIG='';
+let LAST_KEYS=[];
+let LAST_PASS_SET=false;
+let LAST_PASS_VAL='';
+let LAST_GO_HINT='';
+let LAST_PXH={proxy:'',ctl:''};
+let LAST_WB=null;
+let LAST_BACKEND='qwenwork';
 async function loadAccounts(force){
   // force=true 只在用户点「刷新余额」时传：服务端见到 refresh=1 才会打上游。
   // 普通加载（页面初次渲染）不带，避免开页面就产生一次上游请求。
@@ -496,35 +524,58 @@ async function loadAccounts(force){
   if(newestAcc) MANUAL_AT.acc=newestAcc;
   // 颜色固定：已分配的不动，新账号在空闲色里按名字顺序取一个；
   // 这样主力换位、列表重排都不会让账号变色，也不会两个号撞色。
+  // 千问与腾讯共用同一个色板（按 uid/email 取），两边一眼能区分。
   accs.forEach(a=>{if(a.email)ACC_NAME[a.email]=dispName(a)});
   const used=new Set(Object.values(ACC_IDX));
-  accs.map(a=>a.email||a.name||a.id).filter(Boolean).sort()
+  accs.map(a=>a.email||a.name||a.id).filter(Boolean)
+    .concat(((st.workbuddy&&st.workbuddy.accounts)||[]).map(a=>a.uid).filter(Boolean).sort())
     .forEach(k=>{if(Number.isInteger(ACC_IDX[k]))return;
       let i=0;while(used.has(i)&&i<PALETTE.length)i++;
       ACC_IDX[k]=i;used.add(i)});
   const primaryId=st.primaryId;
+  LAST_BACKEND=st.backend||'qwenwork';
+  markGoActive();
+  LAST_KEYS=Array.isArray(st.keys)?st.keys:[];
+  LAST_PASS_SET=!!st.panelPassSet;
+  LAST_PASS_VAL=(st.panelPass&&st.panelPass.pass)||'';
+  LAST_WB=st.workbuddy||null;
+  // 卡头腾讯走向带尾号：当前选中的腾讯会话 uid 尾 4 位
+  try{
+    const acts=(LAST_WB&&LAST_WB.accounts)||[];
+    const act=acts.find(a=>a.uid===(LAST_WB.activeId||st.wbActiveId))||acts[0];
+    LAST_WB_TAIL=act?(act.tail||String(act.uid).replace(/[^0-9a-z]/gi,'').slice(-4)):'';
+  }catch{ LAST_WB_TAIL=''; }
+  refreshKeysSum();
   // 账号 × 模型 正在被上游限流时，卡片上直接标出来（切主力不生效的常见原因）
   const COOL={};
   (st.cooling||[]).forEach(c=>{if(!c.account)return;(COOL[c.account]=COOL[c.account]||[]).push(c)});
   const usedAll=accs.reduce((s,a)=>s+(Number(a.quota?.used)||0),0);
-  $('#accSum').textContent=`共 ${accs.length} 个账号 · 剩余 ${qfmt(st.stats.remaining)} 分`;
-  const mStat=st.manualPrimaryStatus;
-  const mName=st.manualPrimaryId?shortName(accs.find(a=>a.id===st.manualPrimaryId)||{}):'';
-  $('#modeHint').textContent=(!st.manualPrimary?' · 点名字切主力'
-    :(mStat&&mStat!=='ok')?` · 主力 ${mName} 已跳过（${mStat==='quota_low'?'需补额':mStat==='quota_exhausted'?'额度用尽':'不可用'}）`
-    :' · 手动主力');
-  $('#modeHint').className=(mStat&&mStat!=='ok')?'warn':'';
-  const html=accs.length?accs.map(a=>{const isP=a.id===primaryId;const dead=a.status==='quota_exhausted'||a.status==='quota_low';return `<div class="acct${isP?' primary':''}${dead?' dead':''}">
-    <div class="nm" title="点击切换主力" onclick="setPrimary(\'${a.id}\',${isP})"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${accColor(a.email)};margin-right:6px"></span><span style="color:${accColor(a.email)}">${esc(shortName(a))}</span> ${isP?'<span class="tag ok">使用中</span>':''}${a.status==='quota_low'?`<span class="tag warn" title="剩余低于上游预扣线（约 5 积分）：请求进行中要冻 5 积分，余额不够就会被直接拒（402），这个号暂时不派单">需补额</span>`:a.status==='quota_exhausted'?`<span class="tag bad">额度用尽</span>`:''}${(COOL[a.name]||[]).map(c=>`<span class="tag warn" title="${esc(c.model)} 被上游限流，${c.waitSec} 秒后恢复，这段时间该模型会跳过这个号">限流 ${c.waitSec}s</span>`).join('')}</div>
-    <div class="row"><span class="mut">剩余 <span class="big">${qfmt(a.quota?.remaining??0)}</span>${a.quotaCny?.remaining!=null?`<span class="cnyof" title="按套餐折算：${a.plan||'个人基础版'} ${a.creditCnyPerUnit} 元/积分">≈¥${cnyFmt(a.quotaCny.remaining)}</span>`:''}${a.quota?.frozen>0?`<span class="mut" title="上游请求进行中预扣的冻结额度，结算后自动退回">（冻结 ${qfmt(a.quota.frozen)}）</span>`:''}</span><span class="mut">今日已用 <b style="color:#cfc7b5">${qfmt(a.quota?.used??0)}</b>${a.quotaCny?.used!=null?`<span class="cnyof">≈¥${cnyFmt(a.quotaCny.used)}</span>`:''}</span></div>
-    <div class="sub" title="UID ${esc(a.uid||'')}"><span class="mut">${esc(a.plan||'千问办公')} · ${a.status==='ok'?'正常':a.status==='quota_low'?'低于预扣线':a.status==='quota_exhausted'?'额度用尽':esc(a.status)} · ${ago(a.lastRefresh)}刷新</span><span class="ops">
-      <button class="sm" onclick="accAct('account/refresh','${a.id}',this)">刷新</button>
-      <button class="sm" onclick="accAct('account/fingerprint','${a.id}',this)">换指纹</button>
-      <button class="sm dan" onclick="delAcc('${a.id}')">删除</button></span></div></div>`}).join(''):'<div class="empty">还没有账号，点下方「授权登录」</div>';
+  // 左栏 compact：每账号两行 —— 首行名字+状态+按钮，次行剩余/今日。
+  // 人民币≈¥／冻结／套餐／N分钟前／换指纹已按确认意见去掉，只留余额数字；
+  // 额度状态（需补额/用尽/限流）保留小 tag，弹框里另有详述。
+  const wbOn=st.backend==='workbuddy';
+  const qwOn=st.backend==='qwenwork';
+  const wb=st.workbuddy||{};
+  const wbAccs=Array.isArray(wb.accounts)?wb.accounts:[];
+  const wbOk=!!(wb.ok&&wbAccs.length);
+  // 腾讯多会话：一号一文件，各一张卡。
+  // 名字用「腾讯-手机号后四位」（JWT preferred_username 末四位；没有则 uin 后四位、昵称、uid）。
+  const wbNameOf=a=>'腾讯-'+(a.tail||String(a.uid||'').replace(/[^0-9a-z]/gi,'').slice(-4)||'本地');
+  const wbHtml=wbAccs.map(a=>{
+    const isP=wbOn&&a.uid===wb.activeId;
+    const q=a.quota||{};
+    const remainText=(q.ok!==false&&q.remaining!=null)?qfmt(q.remaining):(q.unlimited?'不限量':'—');
+    const remainTip=[q.ok===false?('查询失败：'+(q.error||'未知错误')):null,
+      q.frozen>0?('冻结 '+qfmt(q.frozen)):'',q.packages?(`${q.packages} 个积分包`):'',
+      q.stale?'（缓存值，刷新失败沿用旧数）':''].filter(Boolean).join(' · ')||'官方计费接口（与官网一致）';
+    return `<div class="lacc${isP?' primary':''}">
+    <div class="l1"><span class="lname" title="${isP?'当前使用中':'点击切换到这个腾讯会话'}" onclick="switchToBackend('${esc(a.uid)}')"><span class="adot" style="background:${accColor(a.uid)}"></span>${esc(wbNameOf(a))}</span>${isP?'<span class="tag ok">使用中</span>':''}${a.legacy?'<span class="tag" title="老单文件会话（~/.codebuddy-session.json）">旧</span>':''}<span class="ops"><button class="sm" onclick="wbRefresh('${esc(a.uid)}',this)" title="查一次该会话官方剩余额度">刷新</button><button class="sm dan" onclick="wbDelete('${esc(a.uid)}')" title="删除该腾讯会话（文件移入备份，可恢复）">删除</button></span></div>
+    <div class="l2" title="${esc(remainTip)}">剩余 <b style="color:${accColor(a.uid)}">${remainText}</b> 今日已用 <b>${qfmt(a.usedToday||0)}</b>${a.reqToday?` <span class="mut">· ${a.reqToday}条</span>`:''}</div></div>`;
+  }).join('')+(!wbOk?`<div class="lacc dead"><div class="l1"><span class="lname">腾讯-未登录</span></div><div class="l2">到「密钥与授权」里粘贴会话 JSON</div></div>`:'');
+  const html=(accs.length?accs.map(a=>{const isP=qwOn&&a.id===primaryId;const dead=a.status==='quota_exhausted'||a.status==='quota_low';const nm='千问-'+(a.name||shortName(a));const col=accColor(a.uid||a.email||a.id);return `<div class="lacc${dead?' dead':''}">
+    <div class="l1"><span class="lname" title="点击切换主力${isP?'（当前使用中，再点恢复自动）':''}" onclick="setPrimary('${a.id}',${isP})"><span class="adot" style="background:${col}"></span><span style="color:${col}">${esc(nm)}</span></span>${isP?'<span class="tag ok">使用中</span>':''}${a.status==='quota_low'?'<span class="tag warn">需补额</span>':a.status==='quota_exhausted'?'<span class="tag bad">额度用尽</span>':''}${(COOL[a.name]||[]).map(c=>`<span class="tag warn" title="${esc(c.model)} 被上游限流，${c.waitSec} 秒后恢复">限流 ${c.waitSec}s</span>`).join('')}<span class="ops"><button class="sm" onclick="accAct('account/refresh','${a.id}',this)" title="查一次该号余额（打上游）">刷新</button><button class="sm dan" onclick="delAcc('${a.id}')">删除</button></span></div>
+    <div class="l2">剩余 <b style="color:${col}">${qfmt(a.quota?.remaining??0)}</b> 今日已用 <b>${qfmt(a.quota?.used??0)}</b></div></div>`}).join(''):'<div class="empty">还没有账号，到「密钥」里授权</div>')+wbHtml;
   if(html!==ACC_SIG){ACC_SIG=html;$('#accList').innerHTML=html}
-  const brk=accs.map(a=>`<span style="color:${accColor(a.email)}">${esc(shortName(a))}</span> ${qfmt(a.quota?.used??0)}`).join(' · ');
-  const useHtml=accs.length?`<span>今日已用 <b>${qfmt(usedAll)}</b> 分</span><span class="brk">${brk}</span>`:'';
-  if(useHtml!==USE_SIG){USE_SIG=useHtml;$('#accUse').innerHTML=useHtml}
   // 签名组件缺失 = 所有千问办公请求都发不出去，属于致命配置问题
   if(st.runtime&&st.runtime.ok===false){
     alertBox('runtime-missing','签名组件不可用',
@@ -590,7 +641,8 @@ function checkAccountAlerts(st){
       `你手动指定的主力号当前${why}，请求会临时落到其他账号上。`, 'warn');
   }
   // 完全没有可用号 = 全站不可用，这是最严重的
-  if(accs.length&&!(st.stats?.usable>0)){
+  // 主力档在腾讯/opencode 上时不报：千问池不用，误报会吓人
+  if(accs.length&&!(st.stats?.usable>0)&&(st.backend!=='workbuddy'&&st.backend!=='opencode')){
     want.add('no-usable');
     alertBox('no-usable', '没有可用的千问办公账号',
       `当前 ${accs.length} 个账号全部不可用（额度用尽 / 低于预扣线 / 已停用），` +
@@ -618,7 +670,153 @@ async function accAct(action,id,btn){
   catch(e){opFailed('op-acc','账号操作失败',e)}
   btn.disabled=false;
 }
+// 切到腾讯：点哪张卡用哪个会话（uid），和点千问账号名对称，点谁用谁、单选。
+async function switchToBackend(uid){
+  try{
+    const r=await api('backend/switch',{backend:'workbuddy',uid});
+    if(r.ok===false) throw new Error(r.error||'切换失败');
+    clearAlert('op-backend');
+    toast('已切到腾讯');
+    await loadAccounts();
+  }catch(e){
+    opFailed('op-backend','切换到腾讯失败',e);
+  }
+}
+// 切到 opencode：点下面 opencode 卡即切，不自动选（反代/默认只比千问和腾讯）。
+async function switchToOpencode(){
+  try{
+    const r=await api('backend/switch',{backend:'opencode'});
+    if(r.ok===false) throw new Error(r.error||'切换失败');
+    clearAlert('op-backend');
+    toast('已切到 opencode');
+    await loadAccounts();
+  }catch(e){
+    opFailed('op-backend','切换到 opencode 失败',e);
+  }
+}
+// opencode 卡高亮：loadGo 与 loadAccounts 并行，谁先回不一定，所以两边都调一次。
+function markGoActive(){
+  try{
+    const box=$('#goRows'); if(!box) return;
+    const card=box.querySelector('.lacc'); if(!card) return;
+    const on=LAST_BACKEND==='opencode';
+    card.classList.toggle('primary',on);
+    let tag=card.querySelector('.tag.ok');
+    if(on&&!tag){
+      const l1=card.querySelector('.l1');
+      if(l1) l1.insertAdjacentHTML('beforeend','<span class="tag ok">使用中</span>');
+    }
+    if(!on&&tag) tag.remove();
+  }catch{}
+}
 async function delAcc(id){if(!confirm('确定从池里删除这个账号？'))return;await api('account/delete',{id});loadAccounts()}
+// wb 刷新 = 强制查一次该会话官方剩余额度（60 秒 TTL 只管开页/轮询，按钮永远真打）
+async function wbRefresh(uid,btn){
+  btn.disabled=true;
+  try{await api('workbuddy/refresh',{uid});clearAlert('op-wb');toast('腾讯余额已刷新');await loadAccounts()}
+  catch(e){opFailed('op-wb','腾讯余额刷新失败',e)}
+  btn.disabled=false;
+}
+// wb 删除 = 删指定会话（文件移入 .bak，可恢复）。删的是当前选中的则顺延，
+// 一个不剩且后端在 WB 上时服务端自动切回 QW。
+async function wbDelete(uid){
+  if(!confirm('确定删除这个腾讯会话？文件会移入备份（可恢复）。'))return;
+  try{await api('workbuddy/delete',{uid});clearAlert('op-wb');toast('腾讯会话已删除');await loadAccounts()}
+  catch(e){opFailed('op-wb','腾讯删除失败',e)}
+}
+// 左栏密钥行摘要：面板密码有无 · 代理地址
+// （Go 额度与网关鉴权都跟随 OpenCode，无需在这里设 key）
+function refreshKeysSum(){
+  const el=$('#keysSum');
+  if(!el) return;
+  const ps=LAST_PASS_SET?'面板已设':'面板免密';
+  const px=LAST_PXH.proxy||'代理直连';
+  el.textContent=`${ps} · ${px}`;
+  el.title='点「管理」设置：面板密码 / 代理出口与控制口 / 千问与腾讯授权';
+}
+// ---- 独立弹框：密钥 + 授权统一管理（和右侧异常提示框分离）----
+function openModal(title){
+  $('#modalTitle').textContent=title||'管理';
+  $('#modalWrap').style.display='flex';
+}
+function closeModal(){
+  $('#modalWrap').style.display='none';
+}
+// 密钥+授权管理：分组表单，每组一行状态 + 输入 + 动作，出错就地提示不关框
+function openKeysModal(sec){
+  openModal('密钥与授权管理');
+  renderKeysModal();
+  closeAlertBox('keys-mgr'); // 旧版走提示框的入口已废弃，看到就收掉
+  if(sec){
+    const t=document.getElementById(sec);
+    if(t)t.scrollIntoView({block:'start'});
+  }
+}
+function renderKeysModal(){
+  const wbN=(LAST_WB&&LAST_WB.accounts?LAST_WB.accounts.length:0);
+  $('#modalBody').innerHTML=`
+  <div class="msec" id="m-pass"><h3>1 · 面板密码（局域网 HTTP Basic，本机回环免验证）</h3>
+    <div class="mrow"><span class="mstat">当前：<b style="color:#cfc7b5">${LAST_PASS_SET?'已设':'未设（局域网免密码）'}</b></span></div>
+    <div class="mrow"><span class="grow"><input id="passInp" type="text" value="${esc(LAST_PASS_VAL||'')}" placeholder="输入密码（至少4位，留空=免密码）"></span><button class="sm" onclick="passSave(this)">保存</button><button class="sm" onclick="gwRestart(this)">重启网关</button></div>
+    <div class="mrow"><span class="mstat">改完需重启网关才生效</span></div>
+  </div>
+  <div class="msec" id="m-px"><h3>2 · 代理出口 / 控制口（host:port，清空=直连）</h3>
+    <div class="mrow"><span style="width:52px" class="mstat">出口</span><span class="grow"><input id="pxHttp" type="text" value="${esc(LAST_PXH.proxy||'')}"></span><button class="sm" onclick="pxSet('MUSE_PROXY_HTTP',this)">保存</button></div>
+    <div class="mrow"><span style="width:52px" class="mstat">控制口</span><span class="grow"><input id="pxCtl" type="text" value="${esc(LAST_PXH.ctl||'')}"></span><button class="sm" onclick="pxSet('MUSE_PROXY_CTL',this)">保存</button></div>
+    <div class="mrow"><span class="mstat">保存后自动重启代理生效（约10秒）</span></div>
+  </div>
+  <div class="msec" id="m-qw"><h3>3 · 千问授权（OAuth）</h3>
+    <div class="mrow"><button class="sm pri" onclick="closeModal();addAccount()">授权登录</button><span class="mstat">授权链接显示在页面顶部，走完自动入库</span></div>
+  </div>
+  <div class="msec" id="m-wb"><h3>4 · 腾讯授权（粘贴 JSON${wbN?` · ${wbN} 个`:''}）</h3>
+    <div class="mrow"><textarea id="wbPaste" rows="5" placeholder='{"auth":{"accessToken":"eyJ...","refreshToken":"eyJ...","domain":"www.codebuddy.cn"},"account":{"uid":"...","nickname":"...","uin":"...","enterpriseId":""}}'></textarea></div>
+    <div class="mrow"><button class="sm pri" onclick="wbImport(this)">导入</button><span class="mstat">.codebuddy-session.json 全文，同 uid 覆盖</span></div>
+  </div>`;
+}
+async function passSave(btn){
+  const v=(($('#passInp')||{}).value||'').trim();
+  if(btn){btn.disabled=true;btn.textContent='保存中…'}
+  try{
+    const r=await api('panel/pass',{pass:v});
+    if(r.ok===false)throw new Error(r.error||'保存失败');
+    clearAlert('op-pass');toast(r.message||'已保存');
+    await loadAccounts();renderKeysModal();
+  }catch(e){opFailed('op-pass','面板密码保存失败',e)}
+  if(btn){btn.disabled=false;btn.textContent='保存'}
+}
+async function gwRestart(btn){
+  if(!confirm('重启网关？约 1 秒后生效，页面需手动刷新。'))return;
+  if(btn){btn.disabled=true}
+  try{const r=await api('gateway/restart',{});toast(r.message||'重启中')}
+  catch(e){opFailed('op-restart','重启网关失败',e)}
+  if(btn){btn.disabled=false}
+}
+async function pxSet(k,btn){
+  const id=k==='MUSE_PROXY_HTTP'?'pxHttp':'pxCtl';
+  const v=(($('#'+id)||{}).value||'').trim();
+  if(v&&!/^[^:\s]+:\d+$/.test(v)){toast('格式应为 host:port，清空=直连');return}
+  if(btn){btn.disabled=true;btn.textContent='重启代理中…'}
+  try{
+    const r=await api('secrets/set',{k,v});
+    if(r.ok===false)throw new Error(r.error||'保存失败');
+    clearAlert('op-pxenv');toast(r.message||'已生效');await loadProxy();renderKeysModal();
+  }catch(e){opFailed('op-pxenv','代理地址保存失败',e)}
+  if(btn){btn.disabled=false;btn.textContent='保存'}
+}
+// 腾讯会话粘贴导入（弹框内）：把 .codebuddy-session.json 全文粘进来，一号一文件
+async function wbImport(btn){
+  const data=((($('#wbPaste')||{}).value)||'').trim();
+  if(!data){toast('先粘贴会话文件内容');return}
+  if(btn){btn.disabled=true;btn.textContent='导入中…'}
+  try{
+    const r=await api('workbuddy/import',{data});
+    if(r.ok===false)throw new Error(r.error||'导入失败');
+    clearAlert('op-wb');toast(r.updated?'腾讯会话已更新':'腾讯会话已导入');
+    await loadAccounts();renderKeysModal();
+  }catch(e){opFailed('op-wb','腾讯导入失败',e)}
+  if(btn){btn.disabled=false;btn.textContent='导入会话'}
+}
+// 左栏授权按钮直接进独立弹框对应分区（OAuth 走完要看顶部 addBox，所以先关框）
 function addAccount(){
   const box=$('#addBox');
   // 注意：不能写 display=''。空字符串只是清掉内联样式，CSS 里的
@@ -652,81 +850,84 @@ const pctColor=v=>v>=90?'#e08a80':v>=70?'#e6c07b':'#6fca8f';
 const WIN_MS={'5h':5*3600e3,week:7*86400e3,month:30*86400e3};
 const pacePct=w=>{const len=WIN_MS[w.id];if(!len||!w.resetAt)return null;const left=Math.max(0,w.resetAt-Date.now());return Math.round(Math.min(1,1-left/len)*1000)/10};
 let PX_SIG='';
-let LAST_PROXY=null;
 async function loadProxy(){
   const p=await api('proxy');
-  LAST_PROXY=p;
   const sig=JSON.stringify([p.ok,p.error,p.node,p.delayMs,p.traffic,p.active,p.preflight?.failures,p.proxy,p.upstream,p.lastError,p.usage]);
   if(sig!==PX_SIG){PX_SIG=sig;renderProxyCard(p)}
   renderRequests(p);
-  renderBackends(p);
+  checkPressure(p);
   checkProxyAlerts(p);
   checkCacheGuard(p);
 }
-// 积分后端卡：QW 与 WorkBuddy 并排，点一下切到对方。
-// 只有 go 订阅线的 step-5 受影响——qwen3.8-flash 固定走 QW，不受切换影响。
-let BK_SIG='';
-function renderBackends(p){
-  const b=p.backends;
-  if(!b) return;
-  const cur=b.current||'';
-  const qw=b.qwenwork||{}, wb=b.workbuddy||{};
-  const sig=JSON.stringify([cur,qw.ok,wb.ok,wb.authenticated,wb.error,p.backends.target]);
-  if(sig===BK_SIG) return;
-  BK_SIG=sig;
-  const badge=$('#bkBadge');
-  const wbOk=wb.ok&&wb.authenticated!==false;
-  badge.textContent=wbOk?'两条可用':'仅 QW';
-  badge.className='tag '+(wbOk?'ok':'warn');
-  const row=(id,label,ok,extra,curId)=>{
-    const on=id===curId;
-    return `<div class="bk${on?' on':''}${ok?'':' dead'}" ${ok?`onclick="switchBackend('${id}')"`:''} title="${ok?(on?'当前使用中':'点击切到这条'):'这条不可用'}">
-      <span class="bkdot" style="background:${ok?'#6fca8f':'#7d3a35'}"></span>
-      <span class="bkname">${esc(label)}</span>
-      ${on?'<span class="tag ok">使用中</span>':''}
-      <span class="bkextra mut">${extra}</span>
-    </div>`;
-  };
-  $('#bkRows').innerHTML =
-    row('qwenwork','千问办公',qw.ok!==false, qw.base?esc(qw.base):'', cur) +
-    row('workbuddy','WorkBuddy',wbOk, wbOk?`QPS ${wb.rate?.rate_qps ?? '—'}`:(wb.error?'不可达':''), cur) +
-    `<div class="bkhint">切的是 <b>qwen3.8-flash</b>（转 deepseek）走哪家积分${p.backends.target?` · 当前上游 <code>${esc(p.backends.target)}</code>`:''}；其它模型不受影响</div>`;
-}
-async function switchBackend(id){
-  const cur=(LAST_PROXY?.backends?.current)||'';
-  if(id===cur) return;
-  const name=id==='workbuddy'?'WorkBuddy':'千问办公';
-  try{
-    const r=await api('backend/switch',{backend:id});
-    if(r.ok===false) throw new Error(r.error||'切换失败');
-    clearAlert('op-backend');
-    toast('已切到 '+name);
-    await loadProxy();
-  }catch(e){
-    opFailed('op-backend','切换到 '+name+' 失败',e);
+// 上下文吃紧提醒：某会话最新一条输入占窗口 ≥ 阈值（服务端 QW_CTX_PRESSURE_PCT，默认 80%）。
+// band 按 10 取整展示：同一档内不再重复提醒，跨档/新会话才再提示；压力解除或会话滑出窗口自动收起。
+function checkPressure(p){
+  const want=new Set();
+  for(const pr of (p.pressure||[])){
+    if(!pr.session) continue;
+    const k='ctx:'+pr.session; want.add(k);
+    const title=pr.title||('会话 · '+String(pr.session).replace(/^ses_/,'').slice(-4));
+    const band=Number(pr.band)||0;
+    alertBox(k, `上下文吃紧 · ${title}`,
+      `该会话最新一条输入已占窗口约 <b>${band}%+</b>（${tokFmt(pr.tokens)} / ${tokFmt(pr.window)}，${esc(pr.model||'')}），` +
+      `建议<b>压缩</b>或<b>新开会话</b>再继续。压缩/新开后这条会自动消失。`, 'warn');
   }
+  syncAlerts('ctx-', want);
 }
-
 function renderProxyCard(p){
-  const b=$('#pxBadge');
-  b.textContent=p.ok?'运行中':'不可达';
-  b.className='tag '+(p.ok?'ok':'bad');
+  // 节点栏两行：第一行节点名，第二行按钮（换线/重启/刷新额度/反代）。
+  // 延迟/在途/路由按确认意见去掉，故障走右侧弹框（proxy-down / proxy-lasterr）。
+  const el=$('#nodeRow');
+  LAST_PXH={proxy:p.proxy||'',ctl:p.ctl||''};
+  refreshKeysSum();
+  if(!el) return;
+  const btns=`<div class="nbtns">
+    <button class="sm" onclick="proxyAct('speedtest',this)" title="测速并切到最快节点">换线</button>
+    <button class="sm" onclick="proxyAct('restart',this)">重启</button>
+    <button class="sm" onclick="refreshAllQuota(this)" title="真打上游，刷新下面千问与腾讯的全部额度">刷新额度</button>
+    <button class="sm pri" onclick="pickRichest(this)" title="只比千问和腾讯，按折合人民币选最多的切过去（不含 opencode）">反代</button>
+  </div>`;
   if(!p.ok){
-    $('#pxNode').textContent='—';$('#pxDelay').textContent='—';
-    $('#pxActive').textContent='—';
-    $('#pxRoutes').innerHTML='<span style="color:#e08a80">'+esc(p.error||'8788 无响应')+'</span>';
+    el.innerHTML=`<div class="nline"><span>节点【<span style="color:#e08a80">不可达</span>】</span></div>${btns}`;
+    el.title=p.error||'8788 无响应';
     return;
   }
-  $('#pxNode').textContent=(p.node||'—')+(p.nodeBlocked?'（已禁用）':'');
-  $('#pxDelay').textContent=p.delayMs!=null?p.delayMs+'ms':'—';
-  $('#pxActive').textContent=`${p.active} / ${p.preflight?.failures??0}`;
-  const pf=p.routes?.musePrefixes?.length?p.routes.musePrefixes.join('/'):'muse/beam';
-  $('#pxRoutes').innerHTML=[
-    `<b>${esc(pf)}</b> → 代理 ${esc(p.proxy||'')}`,
-    p.routes?.goStep5Route?`<b>step-5</b> → ${esc(p.routes.goStep5Route)} · QW ${esc(p.routes.goStep5Model||'')}`:'',
-    p.routes?.goFlashTarget?`<b>qwen3.8-flash</b> → QW ${esc(p.routes.goFlashTarget)}`:'',
-    '<b>其他</b> → 直连 '+esc(p.upstream||''),
-  ].filter(Boolean).join('<br>');
+  const nm=(p.node||'—')+(p.nodeBlocked?'（已禁用）':'');
+  el.innerHTML=`<div class="nline"><span>节点【${esc(nm)}】</span></div>${btns}`;
+}
+// 刷新额度：千问全部账号 + 腾讯全部会话，都是用户显式动作，真打上游
+async function refreshAllQuota(btn){
+  btn.disabled=true;const t=btn.textContent;btn.textContent='刷新中…';
+  try{
+    await api('quota/refresh-all',{});
+    for(const a of ((LAST_WB&&LAST_WB.accounts)||[])){ try{await api('workbuddy/refresh',{uid:a.uid})}catch(e){} }
+    clearAlert('op-quota-all');toast('额度已刷新');
+    await loadAccounts();
+  }catch(e){opFailed('op-quota-all','刷新额度失败',e)}
+  btn.disabled=false;btn.textContent=t;
+}
+// 反代：真刷一遍千问+腾讯余额，按折合人民币选最多的切过去（永不自动选 opencode）。
+// opencode 只接受手动点卡切换。会持久化改主力，先确认。
+async function pickRichest(btn){
+  if(!confirm('反代会先刷新全部余额，然后把主力切到剩余最多的账号并落盘（点账号名可再切回）。继续？'))return;
+  btn.disabled=true;const t=btn.textContent;btn.textContent='刷余额并切换…';
+  try{
+    const r=await api('account/pick-richest',{fresh:true});
+    if(r.ok===false)throw new Error(r.error||'切换失败');
+    clearAlert('op-richest');
+    const line=(r.ranked||[]).slice(0,3).map(x=>`${x.name} ¥${x.cny}`).join(' · ');
+    toast(`已反代到 ${r.account}（¥${r.cny}）`);
+    log2panel('反代结果',`已切到 <b>${esc(r.account)}</b>（剩余 ${qfmt(r.remaining||0)} ≈ ¥${r.cny}）<br><span class="mut">排序：${esc(line)}</span>`);
+    await loadAccounts();
+  }catch(e){opFailed('op-richest','反代切换失败',e)}
+  btn.disabled=false;btn.textContent=t;
+}
+// 轻量提示（右下角浮层，几秒后消失），用于"操作成功但值得看一眼结果"的场合
+function log2panel(title,body){
+  const d=document.createElement('div');
+  d.style.cssText='position:fixed;right:20px;bottom:20px;background:#222;color:#e6e1d5;padding:10px 14px;border-radius:8px;font-size:12.5px;z-index:99;max-width:320px;border:1px solid #4a4436;line-height:1.5';
+  d.innerHTML=`<div style="font-weight:600;margin-bottom:2px">${esc(title)}</div>${body}`;
+  document.body.appendChild(d);setTimeout(()=>d.remove(),6000);
 }
 async function proxyAct(op,btn){
   btn.disabled=true;const t=btn.textContent;btn.textContent=op==='speedtest'?'测速中…':'重启中…';
@@ -744,25 +945,69 @@ const tokFmt=n=>{
   if(v<1000000)return (v/1000).toFixed(v<10000?1:0)+'K';
   return (v/1000000).toFixed(2)+'M';
 };
-const tokenTip=r=>{
-  const p=r.promptTokens, c=r.cachedTokens, o=r.completionTokens;
-  if(p==null)return '这条没记录到 token（老版本代理或失败请求）';
-  const miss=Math.max(0,p-(c||0));
-  return `未命中 ${miss} · 命中 ${c||0} · 输出 ${o??0}`;
+// 各列超阈值标红（调这里就行）：上下文占窗口比例、单条价格、首字节、总耗时
+const TH={ctx:80, cacheRed:60, price:0.1, ttft:10000, dur:60000};
+// 上下文窗口表（服务端下发：QW 档 + muse 全系 1M；未知模型显示原始量）
+let CTXW={};
+function ctxWindowOf(r){
+  const noPre=s=>String(s||'').replace(/^opencode-go\//,'');
+  return CTXW[r.model]||CTXW[noPre(r.model)]||CTXW[r.clientModel]||CTXW[noPre(r.clientModel)]
+    ||(String(r.model||r.clientModel||'').startsWith('muse-')?1048576:null);
+}
+// 上下文列：输入占窗口的百分比（和缓存列一样看百分比）。≥80% 红色，≥50% 黄色。
+function ctxCell(r){
+  const p=Number(r.promptTokens);
+  if(!Number.isFinite(p)||p<=0)return '<span class="mut">—</span>';
+  const w=ctxWindowOf(r);
+  if(!w) return `<span class="mut" title="未知该模型窗口，只显示原始量 ${tokFmt(p)}">${tokFmt(p)}</span>`;
+  const pct=p/w*100;
+  const cls=pct>=TH.ctx?'rx':pct>=50?'crate warn':'';
+  return `<span class="${cls}" title="输入 ${tokFmt(p)} / 窗口 ${tokFmt(w)}">${pct>=100?'100+':pct.toFixed(1)}%</span>`;
+}
+// 模型列：会话模型和实际模型合并一列；两者不一致时实际模型红色（走了改写/透传）。
+// 实际模型名的展示映射：上游键 → 人能认的名字。只改展示，不碰请求。
+// 主力档对外叫 deepseek-v4.1-flash，网关内部映射成上游键 deepseek-flash，
+// 真正跑的是 DeepSeek-V4.1-Flash-1017，所以统一显示这个名字。
+const MODEL_LABEL = {
+  'deepseek-flash': 'DeepSeek-V4.1-Flash-1017',
+  'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash-1017',
 };
-// 缓存列：命中率越高越省钱；命中 0 时明确标「冷」（这一条要付全价）
+const labelOf = m => MODEL_LABEL[m] || m;
+function modelCell(r){
+  const c=r.clientModel||r.model||'—', m=r.model||'—';
+  const lc=labelOf(c), lm=labelOf(m);
+  // 映射后是同一个模型（只是键不同，如 deepseek-v4.1-flash → deepseek-flash）：
+  // 不显示箭头，否则会出现「1017 → 1017」这种废话。
+  if(lc===lm) return `<span title="${esc(m)}">${esc(lc)}</span>`;
+  // 确实是两个不同模型：实际模型标红
+  return `<span title="${esc(c+' → '+m)}">${esc(lc)}<span class="rx">→${esc(lm)}</span></span>`;
+}
+// 卡头走向：取该会话最新一条的路由口径，qwen-xxx 显示成 千问-xxx，wb 显示成 腾讯
+let LAST_WB_TAIL='';
+function headRoute(r){
+  const t=routeLabel(r||{}).text;
+  const m=/^qwen-(.*)$/i.exec(t);
+  if(m) return '千问-'+m[1];
+  if(t==='wb') return '腾讯-'+LAST_WB_TAIL;
+  return t;
+}
+function headRouteKind(r){
+  return routeLabel(r||{}).kind;
+}
+// 缓存列：命中率越高越省钱；命中 0 标「冷」（这一条付全价，红色）；低于 60% 红色，60~90 黄色。
 function cacheCell(r){
   const p=Number(r.promptTokens), c=r.cachedTokens;
   if(!Number.isFinite(p)||p<=0||c==null)return '<span class="mut">—</span>';
-  if(c<=0)return '<span class="tag cold" title="这条没命中缓存：该前缀在这个账号上是第一次出现，按全价计费">冷</span>';
+  if(c<=0)return '<span class="rx" title="这条没命中缓存：该前缀在这个账号上是第一次出现，按全价计费">冷</span>';
   const miss=Math.max(0,p-c);
   // 一位小数，避免 99.5% 被四舍五入成看起来「永远 100%」
   const rate=c>=p?100:Math.floor(c/p*1000)/10;
-  const tone=rate>=90?'':'warn';
-  return `<span class="crate ${tone}" title="命中 ${c} / ${p} token，未命中 ${miss}">${rate.toFixed(1)}%</span>`;
+  return `<span class="${rate<TH.cacheRed?'rx':('crate '+(rate>=90?'':'warn'))}" title="命中 ${c} / ${p} token，未命中 ${miss}">${rate.toFixed(1)}%</span>`;
 }
 function routeLabel(r){
   const route=r.route||'', path=r.path||'', acc=String(r.account||'').trim();
+  // 走 WorkBuddy 的请求：网关会把账号标成 workbuddy，路由上单独显示 wb
+  if(acc==='workbuddy') return {text:'wb',kind:'gopx'};
   const qw=acc?`qwen-${acc.replace(/^qwen-/i,'')}`:'qwen';
   // 走 QW 网关的（qwen/step 两线都算）→ qwen-账号
   if(route==='go-qwenwork'||route==='step-qwenwork') return {text:qw,kind:'qw'};
@@ -785,13 +1030,15 @@ const cnyFmt=v=>{
   return n.toFixed(2);
 };
 // 价格列：按官网标准价折算的人民币。总价 = 写入(未命中×input) + 缓存(命中×cache) + 写出(output)
+// 单条 ≥0.1 元标红（日常中位数约 0.005，0.1 已是 20 倍，值得看一眼）
 function priceCell(r){
   const t=cnyFmt(r.cny);
   if(t==null)return '<span class="mut">—</span>';
   const p=Number(r.promptTokens),miss=Number(r.missTokens);
+  const hot=Number(r.cny)>=TH.price;
   const cold=Number.isFinite(p)&&Number.isFinite(miss)&&p>0&&miss>=p;
   const tip=`${r.usd!=null?`≈ $${r.usd.toFixed(6)} · `:''}未命中 ${miss??'—'} / 输入 ${p??'—'} · 汇率 ${FX}`;
-  return `<span class="cny${cold?' cold':''}" title="${esc(tip)}">¥${t}</span>`;
+  return `<span class="cny${cold?' cold':''}${hot?' hot':''}" title="${esc(tip)}">¥${t}</span>`;
 }
 // 会话名：优先标题；查不到标题就退回「会话 · 尾 4 位」，不显示整串 ses_xxx。
 // 有些客户端只发 hash 形式的会话头（不在会话库里），这类必然查不到标题。
@@ -811,6 +1058,7 @@ let REQ_SIG='\u0000', REQ_PRIMED=false;
 let FX=6.69;
 function renderRequests(p){
   FX=Number(p.fx)||FX;
+  CTXW=p.ctxWindows||{};
   const rows=(p.recent||[]).filter(r=>r.model);
   const now=Date.now();
   for(const r of rows) if(!REQ_SEEN.has(r.sid)) REQ_SEEN.set(r.sid, REQ_PRIMED?now:now-60000);
@@ -900,9 +1148,6 @@ function renderRequests(p){
   const cards=[];
   for(const g of ordered){
     const shown=g.rows.slice(0,10);
-    const priced=shown.filter(r=>r.cny!=null);
-    const noTokN=shown.length-priced.length;
-    const coldN=shown.filter(r=>{const p=Number(r.promptTokens),m=Number(r.missTokens);return Number.isFinite(p)&&Number.isFinite(m)&&p>0&&m>=p}).length;
     const full=g.sessionCny!=null;
     // 全量汇总为 0 且窗口内没有任何有效 token：这类会话（如只有失败请求）不算「有价格」，
     // 显示「—」而不是 ¥0，否则会让人以为真的不花钱。
@@ -914,63 +1159,31 @@ function renderRequests(p){
     const sumTip=full
       ?`该会话全部记录的累计（服务端按模型汇总）${g.sessionUnpriced?`，其中 ${g.sessionUnpriced} 个模型无标价未计入`:''}`
       :`会话不在本地库里，显示的是窗口内 ${g.winPriced} 条之和`;
-    // 首字节（模型侧响应速度）：只统计有 firstMs 且成功的请求，
-    // 给最小/最大/平均三档——最小值反映网络与排队下限，最大值暴露卡顿，平均看整体。
-    const ttfts=shown.filter(r=>r.outcome==='ok'&&Number.isFinite(Number(r.firstMs))&&Number(r.firstMs)>0).map(r=>Number(r.firstMs));
-    let ttftTxt='';
-    if(ttfts.length){
-      const mn=Math.min(...ttfts), mx=Math.max(...ttfts);
-      const avg=ttfts.reduce((a,b)=>a+b,0)/ttfts.length;
-      ttftTxt=`<span class="ttft" title="模型首字节（开始出字）耗时，统计本卡内 ${ttfts.length} 条成功请求：最小 ${durFmt(mn)} · 最大 ${durFmt(mx)} · 平均 ${durFmt(avg)}">首字 <b>${durFmt(avg)}</b> <span class="mut">${durFmt(mn)}~${durFmt(mx)}</span></span>`;
-    }
-    // 这三项原在代理卡上（全局口径），现按会话分别统计：
-    //   累计流量 = 该会话在这张卡里的收发字节（请求体 + 响应体）
-    //   今日缓存 = 该会话所有记录（含卡外的）的命中率
-    //   近 30 分钟 = 该会话落在最近 30 分钟的花费
+    // 卡头流量 = 该会话在这张卡里的收发字节（请求体 + 响应体），只算窗口内
     const gBytes=g.rows.reduce((a,r)=>a+(Number(r.bytes)||0)+(Number(r.size)||0),0);
-    // 缓存率用 g.rows（整个窗口内该会话的全部记录），比只看 10 条更稳
-    const gp=g.rows.filter(r=>Number(r.promptTokens)>0);
-    const gPrompt=gp.reduce((a,r)=>a+Number(r.promptTokens),0);
-    const gCached=gp.reduce((a,r)=>a+Math.min(Number(r.cachedTokens)||0,Number(r.promptTokens)||0),0);
-    const gHit=gPrompt>0?(gCached>=gPrompt?100:Math.floor(gCached/gPrompt*1000)/10):null;
-    const gCold=gp.filter(r=>(Number(r.cachedTokens)||0)<=0).length;
-    // 近 30 分钟：这个会话的请求里，落在窗口内的那些
-    const cut30=now-30*60*1000;
-    const w30=g.rows.filter(r=>{
-      const ms=Number(r.atMs)||Date.parse(String(r.at||'').replace(' ','T'));
-      return Number.isFinite(ms)&&ms>=cut30&&r.cny!=null;
-    });
-    const wCny=w30.reduce((a,r)=>a+Number(r.cny),0);
-    const wCold=w30.filter(r=>{const p=Number(r.promptTokens),m=Number(r.missTokens);return Number.isFinite(p)&&Number.isFinite(m)&&p>0&&m>=p}).length;
+    // 卡头走向 = 该会话最新一条的模型代理走向（如 千问-0080 / 腾讯 / go / go-proxy）
+    const hRoute=headRoute(g.rows[0]), hKind=headRouteKind(g.rows[0]);
     const rowsHtml = shown.map(r=>{
       const age=(now-(REQ_SEEN.get(r.sid)||now))/1000;
       const hl=age<8?` class="new" style="--d:-${age.toFixed(2)}s"`:'';
-      const rt=routeLabel(r);
       const ttft = r.firstMs!=null?durFmt(r.firstMs):'—';
-      const model=r.clientModel||r.model||'—';
+      const ttftHot=Number(r.firstMs)>=TH.ttft;
+      const durHot=Number(r.ms)>=TH.dur;
       return `<tr${hl}${r.error?` title="${esc(r.error)}"`:''}>
         <td class="l mut">${esc((r.at||'').slice(11,16)||'—')}</td>
-        <td class="l"><span class="rt rt-${rt.kind}">${esc(rt.text)}</span></td>
-        <td class="l mono">${esc(r.clientModel||r.model||'—')}</td>
-        <td class="l mono${r.clientModel&&r.clientModel!==r.model?' dim':''}" title="${esc((r.clientModel||'')+' → '+(r.model||''))}">${esc(r.model||'—')}</td>
-        <td class="r mut" title="${tokenTip(r)}">${tokFmt(r.promptTokens)}</td>
+        <td class="l mono">${modelCell(r)}</td>
+        <td class="r">${ctxCell(r)}</td>
         <td class="r">${cacheCell(r)}</td>
         <td class="r">${priceCell(r)}</td>
-        <td class="r mut" title="首字节 ${fmt(r.firstMs??0)} ms">${ttft}</td>
-        <td class="r mut">${durFmt(r.ms)}</td>
+        <td class="r${ttftHot?' rx':' mut'}" title="首字节 ${fmt(r.firstMs??0)} ms">${ttft}</td>
+        <td class="r${durHot?' rx':' mut'}">${durFmt(r.ms)}</td>
         <td class="c status" title="${r.outcome==='ok'?'成功':r.outcome==='warn'?'中断':'失败'}">${r.outcome==='ok'?'<span class="dot-ok">●</span>':r.outcome==='warn'?'<span class="dot-warn">●</span>':'<span class="dot-bad">●</span>'}</td></tr>`}).join('');
-    cards.push(`<div class="card${g.id?'':' misc'}" title="${esc(g.id||'')}">
+    cards.push(`<div class="card${g.id?'':' misc'}" title="${esc(g.id||'')} · 累计 ${sumTxt}（${esc(sumTip)}）">
       <div class="ch">
-        <div class="c1"><span class="cname">${esc(sessName(g))}</span><span class="cday" title="今天 00:00 至今，该会话按官网标价折算的花费（服务端从 OpenCode 库按日期汇总，不是窗口内这 200 条）">今日 <b>${g.dayCny!=null?'¥'+cnyFmt(g.dayCny):'—'}</b></span><span class="cprice${full?'':' approx'}" title="${esc(sumTip)}">${sumTxt}</span></div>
-        <div class="c2">${ttftTxt}<span class="mut">${shown.length}/${g.rows.length}条</span></div>
-        <div class="c3">
-          <span title="该会话累计收发字节（请求体 + 响应体），只算窗口内这 ${g.rows.length} 条">流量 <b>${gb(gBytes)}</b></span>
-          <span class="hit" title="该会话窗口内 ${gp.length} 条有 token 的请求，命中 ${gCached} / 共 ${gPrompt}${gCold?` · 冷 ${gCold} 条`:''}">缓存 ${gHit!=null?`<b style="color:${gHit>=90?'#6fca8f':gHit>=60?'#e6c07b':'#e08a80'}">${gHit.toFixed(1)}%</b>`:'<span class="mut">—</span>'}${gCold?`<span class="cold">冷 ${gCold}</span>`:''}</span>
-          <span title="该会话落在最近 30 分钟的 ${w30.length} 条请求合计${wCold?` · 其中冷启动 ${wCold} 条`:''}。代理只保留最近 200 条记录，请求很密时更早的已看不到，这个金额是下限">近30分 <b style="color:#e6c07b">${w30.length?'¥'+cnyFmt(wCny):'—'}</b></span>
-        </div>
+        <div class="c1"><span class="cname">${esc(sessName(g))}</span><span class="rt rt-${hKind}">【${esc(hRoute)}】</span><span class="cday" title="今天 00:00 至今，该会话按官网标价折算的花费（服务端从 OpenCode 库按日期汇总，不是窗口内这 200 条）">¥${g.dayCny!=null?cnyFmt(g.dayCny):'—'}</span><span class="cflow" title="该会话累计收发字节（请求体 + 响应体），只算窗口内这 ${g.rows.length} 条">流量 <b>${gb(gBytes)}</b></span></div>
       </div>
-      <table><colgroup><col class="c-time"><col class="c-route"><col class="c-model"><col class="c-model2"><col class="c-tok"><col class="c-cache"><col class="c-price"><col class="c-ttft"><col class="c-dur"><col class="c-ok"></colgroup>
-        <thead><tr><th class="l">时间</th><th class="l">路由</th><th class="l">会话模型</th><th class="l">实际模型</th><th class="r">token</th><th class="r">缓存</th><th class="r">价格</th><th class="r">首字</th><th class="r">耗时</th><th class="c" title="请求结果">态</th></tr></thead>
+      <table><colgroup><col class="c-time"><col class="c-model"><col class="c-ctx"><col class="c-cache"><col class="c-price"><col class="c-ttft"><col class="c-dur"><col class="c-ok"></colgroup>
+        <thead><tr><th class="l">时间</th><th class="l">模型</th><th class="r">上下文</th><th class="r">缓存</th><th class="r">价格</th><th class="r">首字</th><th class="r">耗时</th><th class="c" title="请求结果">态</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
     </div>`);
@@ -982,25 +1195,28 @@ let GO_SIG='';
 async function loadGo(force){
   // 同理：只有点「刷新」才 force=1 真打上游，否则用服务端缓存。
   const g=await api('go'+(force?'?force=1':''));
+  LAST_GO_HINT=g.keyHint||'跟随 OpenCode';
+  refreshKeysSum();
   // 服务端回了缓存的真实拉取时间：用它显示年龄，页面刷新后也不会变成「未手动刷新」
   if(g.cachedAt) MANUAL_AT.go=Number(g.cachedAt)||MANUAL_AT.go;
   const sig=JSON.stringify(g);
   if(sig!==GO_SIG){
     GO_SIG=sig;
-    const b=$('#goBadge');
-    b.textContent=g.ok?'正常':'不可用';
-    b.className='tag '+(g.ok?'ok':'bad');
+    // 左栏 compact：opencode 首行名字+key来源+刷新/换key，下面三行窗口。
+    // 格式：5小时【19:01】+ 进度条 + 4%（重置时间用 resetStr，与用户示例一致）。
+    const goHint=g.keyHint||'';
     if(!g.ok){
-      $('#goRows').innerHTML='<div class="px-line"><span style="color:#e08a80">'+esc(g.error||'读取失败')+'</span></div>';
+      $('#goRows').innerHTML=`<div class="lacc"><div class="l1"><span class="lname" title="点击切换到 opencode（走 Go 订阅额度）" onclick="switchToOpencode()">opencode</span><span class="mut" style="font-size:11.5px">${esc(goHint)}</span><span class="ops"><button class="sm" onclick="manualRefresh('go',this)">刷新</button></span></div><div class="l2" style="color:#e08a80">${esc(g.error||'读取失败')}</div></div>`;
     }else{
-      $('#goRows').innerHTML=(g.windows||[]).map(w=>{
+      $('#goRows').innerHTML=`<div class="lacc"><div class="l1"><span class="lname" title="点击切换到 opencode（走 Go 订阅额度）" onclick="switchToOpencode()">opencode</span><span class="mut" style="font-size:11.5px" title="Go 额度用的 key：默认跟随 OpenCode">${esc(goHint)}</span><span class="ops"><button class="sm" onclick="manualRefresh('go',this)" title="向 opencode.ai 查一次订阅额度。为避免风控，不自动刷新">刷新</button></span></div>`+(g.windows||[]).map(w=>{
         const pace=pacePct(w);
         const tip=pace!=null?`按时间应 ≤ ${pace}%（竖线）`:'' ;
         return `<div class="go-win">
-          <div class="px-line"><span class="mut">${esc(w.label)}</span><span class="v"><span style="color:${pctColor(w.percent)};font-variant-numeric:tabular-nums">${w.percent}%</span>${w.resetAt?' · '+resetStr(w.resetAt)+' 重置':''}</span></div>
+          <div class="px-line"><span class="mut">${esc(w.label)}【${esc(resetStr(w.resetAt))}】</span><span class="v"><span style="color:${pctColor(w.percent)};font-variant-numeric:tabular-nums">${w.percent}%</span></span></div>
           <div class="bar" title="${esc(tip)}"><i style="width:${Math.min(100,w.percent)}%;background:${pctColor(w.percent)}"></i>${pace!=null?`<b style="left:${pace}%"></b>`:''}</div>
-        </div>`}).join('');
+        </div>`}).join('')+`</div>`;
     }
+    markGoActive();
   }
   checkGoAlerts(g);
   renderRefreshAge();
@@ -1038,7 +1254,7 @@ function checkGoAlerts(g){
     clearAlert(k);
   }
 }
-loadAll();
+loadAll(true);
 renderRefreshAge();
 // 所有模块都自动刷新（不再需要点页面刷新）
 // 刷新失败说明面板本身拿不到数据：常驻弹框，恢复了才消失
@@ -1054,11 +1270,14 @@ function poll(fn){
     clearAlert('poll-fail');
   }).catch(reportFail)
 }
-// 只有「最近请求 / 代理状态」自动刷新——它们读的是本地内存，不打上游。
+// 轮询只碰「最近请求 / 代理状态」——它们读的是本地内存，不打上游。
 setInterval(()=>poll(loadProxy),1000);
-// 账号余额与 OpenCode Go 额度**不自动刷新**：这两项每次都要真打上游，
-// 页面开着就定时拉会被风控当成高频探测。改为手动点按钮（见各卡片顶部的「刷新」）。
+// 账号余额**不自动刷新**：每次都要真打上游，页面开着定时拉会被风控当成高频探测，
+// 只在点各号「刷新」时查。Go 额度开页/F5 拉一次（用户手动动作），之后只在点「刷新」时查。
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll(loadProxy)}});
+// 独立弹框：点遮罩空白处或按 Esc 关闭
+$('#modalWrap').addEventListener('click',e=>{if(e.target&&e.target.id==='modalWrap')closeModal()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 </script>
 </body>
 </html>
