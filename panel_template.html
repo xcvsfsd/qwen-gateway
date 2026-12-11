@@ -158,6 +158,15 @@ td.dim{color:#6f6a5e}
 #addBox{display:none;background:#211f1b;border:1px dashed #4a4436;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px}
 #addBox a{color:#e8a87c}
 .empty{text-align:center;color:#6b6558;padding:18px}
+/* 积分后端：一行一条，可点切换；当前那条高亮 */
+.bk{display:flex;align-items:center;gap:7px;padding:4px 9px;margin-bottom:4px;border:1px solid #35322a;border-radius:7px;background:#211f1b;font-size:12.5px;cursor:pointer}
+.bk:hover{border-color:#6b6250;background:#262320}
+.bk.on{border-color:#8a5a33;background:#2a2118;box-shadow:inset 3px 0 0 #d97b4f;cursor:default}
+.bk.dead{opacity:.55;cursor:not-allowed}
+.bkdot{width:8px;height:8px;border-radius:50%;flex:none}
+.bkname{color:#e6e1d5;font-weight:600}
+.bkextra{margin-left:auto;font-size:11px;white-space:nowrap}
+.bkhint{margin-top:2px;font-size:11px;color:#6f6a5e;line-height:1.4}
 .px-line{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;line-height:1.45}
 .px-line .v{color:#e6e1d5;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .px-routes{margin-top:3px;padding-top:4px;border-top:1px solid #2a2721;font-size:11.5px;line-height:1.55;color:#9a9484}
@@ -184,6 +193,11 @@ td.dim{color:#6f6a5e}
     <div class="ops" style="margin-top:2px">
       <button class="sm pri" onclick="addAccount()">授权登录</button>
     </div>
+  </div>
+  <!-- 积分后端：QW 与 WorkBuddy 二选一，点击切换 go 订阅线 step-5 走哪家 -->
+  <div class="sec" id="sec-backend">
+    <h2>积分后端 <span class="tag" id="bkBadge">…</span></h2>
+    <div id="bkRows"><div class="empty">加载中…</div></div>
   </div>
   <div class="sec" id="sec-go">
     <h2>OpenCode Go <span class="tag" id="goBadge">…</span> <button class="sm fr" id="goRefresh" onclick="manualRefresh('go',this)" title="向 opencode.ai 查一次订阅额度。为避免风控，不自动刷新">刷新</button></h2>
@@ -638,14 +652,61 @@ const pctColor=v=>v>=90?'#e08a80':v>=70?'#e6c07b':'#6fca8f';
 const WIN_MS={'5h':5*3600e3,week:7*86400e3,month:30*86400e3};
 const pacePct=w=>{const len=WIN_MS[w.id];if(!len||!w.resetAt)return null;const left=Math.max(0,w.resetAt-Date.now());return Math.round(Math.min(1,1-left/len)*1000)/10};
 let PX_SIG='';
+let LAST_PROXY=null;
 async function loadProxy(){
   const p=await api('proxy');
+  LAST_PROXY=p;
   const sig=JSON.stringify([p.ok,p.error,p.node,p.delayMs,p.traffic,p.active,p.preflight?.failures,p.proxy,p.upstream,p.lastError,p.usage]);
   if(sig!==PX_SIG){PX_SIG=sig;renderProxyCard(p)}
   renderRequests(p);
+  renderBackends(p);
   checkProxyAlerts(p);
   checkCacheGuard(p);
 }
+// 积分后端卡：QW 与 WorkBuddy 并排，点一下切到对方。
+// 只有 go 订阅线的 step-5 受影响——qwen3.8-flash 固定走 QW，不受切换影响。
+let BK_SIG='';
+function renderBackends(p){
+  const b=p.backends;
+  if(!b) return;
+  const cur=b.current||'';
+  const qw=b.qwenwork||{}, wb=b.workbuddy||{};
+  const sig=JSON.stringify([cur,qw.ok,wb.ok,wb.authenticated,wb.error]);
+  if(sig===BK_SIG) return;
+  BK_SIG=sig;
+  const badge=$('#bkBadge');
+  const wbOk=wb.ok&&wb.authenticated!==false;
+  badge.textContent=wbOk?'两条可用':'仅 QW';
+  badge.className='tag '+(wbOk?'ok':'warn');
+  const row=(id,label,ok,extra,curId)=>{
+    const on=id===curId;
+    return `<div class="bk${on?' on':''}${ok?'':' dead'}" ${ok?`onclick="switchBackend('${id}')"`:''} title="${ok?(on?'当前使用中':'点击切到这条'):'这条不可用'}">
+      <span class="bkdot" style="background:${ok?'#6fca8f':'#7d3a35'}"></span>
+      <span class="bkname">${esc(label)}</span>
+      ${on?'<span class="tag ok">使用中</span>':''}
+      <span class="bkextra mut">${extra}</span>
+    </div>`;
+  };
+  $('#bkRows').innerHTML =
+    row('qwenwork','千问办公',qw.ok!==false, qw.base?esc(qw.base):'', cur) +
+    row('workbuddy','WorkBuddy',wbOk, wbOk?`QPS ${wb.rate?.rate_qps ?? '—'}`:(wb.error?'不可达':''), cur) +
+    `<div class="bkhint">切的是 go 订阅线的 step-5；qwen3.8-flash 固定走千问办公，不受影响</div>`;
+}
+async function switchBackend(id){
+  const cur=(LAST_PROXY?.backends?.current)||'';
+  if(id===cur) return;
+  const name=id==='workbuddy'?'WorkBuddy':'千问办公';
+  try{
+    const r=await api('backend/switch',{backend:id});
+    if(r.ok===false) throw new Error(r.error||'切换失败');
+    clearAlert('op-backend');
+    toast('已切到 '+name);
+    await loadProxy();
+  }catch(e){
+    opFailed('op-backend','切换到 '+name+' 失败',e);
+  }
+}
+
 function renderProxyCard(p){
   const b=$('#pxBadge');
   b.textContent=p.ok?'运行中':'不可达';

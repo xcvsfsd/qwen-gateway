@@ -545,6 +545,31 @@ async function handleChat(req, res, key) {
 // ---------- 模型代理层（muse-proxy，127.0.0.1:8788）----------
 // 只做只读聚合 + 两个运维动作，代理本身仍是独立进程（重写运行时代价大）。
 const MUSE_BASE = process.env.MUSE_PROXY_BASE || 'http://127.0.0.1:8788'
+// WorkBuddy 网关（CodeBuddy 国内版）：go 订阅线 step-5 的另一条后端。
+// 和 QW 一样用积分，但单价/耐用度不同，面板上可以点着切换。
+const WB_BASE = process.env.WB_GATEWAY_BASE || 'http://127.0.0.1:8789'
+let wbCache = { at: 0, data: null }
+
+async function wbInfo() {
+  if (wbCache.data && Date.now() - wbCache.at < 3000) return wbCache.data
+  let info
+  try {
+    const r = await fetch(WB_BASE + '/health', { signal: AbortSignal.timeout(3000) })
+    const j = await r.json()
+    info = {
+      ok: j.status === 'ok',
+      base: WB_BASE,
+      authenticated: j.authenticated === true,
+      tokenValid: j.token_valid === true,
+      uptime: j.uptime_seconds ?? null,
+      rate: j.rate_limiter || null,
+    }
+  } catch (e) {
+    info = { ok: false, base: WB_BASE, error: redact(e.message || String(e)) }
+  }
+  wbCache = { at: Date.now(), data: info }
+  return info
+}
 
 // 会话标题：面板需要「这条请求属于哪个会话」，而 OpenCode 的 x-opencode-session-id
 // 是一串 ses_xxx。标题只在会话库里有，且几乎不变，所以按 id 缓存，命中就不查库。
@@ -920,6 +945,12 @@ async function proxyInfo() {
         goFlashTarget: h.go?.qwen38_target || '',
         qwGateway: h.go?.qw_gateway || '',
       },
+      // 两条后端的状态并排给面板：当前在用哪条、另一条通不通
+      backends: {
+        current: h.go?.step5_route || '',
+        qwenwork: { ok: true, base: h.go?.qw_gateway || '', label: '千问办公' },
+        workbuddy: { ...(await wbInfo()), label: 'WorkBuddy' },
+      },
       recent: (h.requests?.recent || []).slice(0, 200).map(r => {
         // 走 QW 网关的按人民币直计，直连的按美元标价 × 汇率。
         // 两者价目表完全不同，混用会差好几倍（QW 实际跑 qwen3.8-flash 的人民币价）。
@@ -1207,6 +1238,33 @@ const server = http.createServer(async (req, res) => {
         const r = await proxyAction(op)
         log({ type: 'proxy_action', op, ok: !!r.ok, message: r.message || r.error || '' })
         return json(res, r.ok ? 200 : 502, r)
+      }
+
+      // 切换 go 订阅线 step-5 的后端（QW 积分 ↔ WorkBuddy 积分）
+      if (action === 'backend/switch' && req.method === 'POST') {
+        const { backend } = await readBody(req)
+        const want = String(backend || '').trim().toLowerCase()
+        if (!['qwenwork', 'workbuddy'].includes(want)) {
+          return json(res, 400, { ok: false, error: '只支持 qwenwork / workbuddy' })
+        }
+        // 切到 workbuddy 前先确认它真的活着，否则切过去就是全挂
+        if (want === 'workbuddy') {
+          const wb = await wbInfo()
+          if (!wb.ok) return json(res, 400, { ok: false, error: 'WorkBuddy 网关不可用：' + (wb.error || '无响应') })
+        }
+        try {
+          const r = await fetch(MUSE_BASE + '/__go-backend', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ backend: want }),
+            signal: AbortSignal.timeout(8000),
+          })
+          const j = await r.json().catch(() => ({}))
+          proxyCache = { at: 0, data: null }
+          log({ type: 'backend_switch', to: want, ok: r.ok && j.ok !== false })
+          return json(res, r.ok && j.ok !== false ? 200 : 502, j)
+        } catch (e) {
+          return json(res, 502, { ok: false, error: redact(e.message || String(e)) })
+        }
       }
 
       if (action === 'logs' && req.method === 'GET') {
