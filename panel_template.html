@@ -671,7 +671,7 @@ function renderBackends(p){
   if(!b) return;
   const cur=b.current||'';
   const qw=b.qwenwork||{}, wb=b.workbuddy||{};
-  const sig=JSON.stringify([cur,qw.ok,wb.ok,wb.authenticated,wb.error]);
+  const sig=JSON.stringify([cur,qw.ok,wb.ok,wb.authenticated,wb.error,p.backends.target]);
   if(sig===BK_SIG) return;
   BK_SIG=sig;
   const badge=$('#bkBadge');
@@ -690,7 +690,7 @@ function renderBackends(p){
   $('#bkRows').innerHTML =
     row('qwenwork','千问办公',qw.ok!==false, qw.base?esc(qw.base):'', cur) +
     row('workbuddy','WorkBuddy',wbOk, wbOk?`QPS ${wb.rate?.rate_qps ?? '—'}`:(wb.error?'不可达':''), cur) +
-    `<div class="bkhint">切的是 go 订阅线的 step-5；qwen3.8-flash 固定走千问办公，不受影响</div>`;
+    `<div class="bkhint">切的是 <b>qwen3.8-flash</b>（转 deepseek）走哪家积分${p.backends.target?` · 当前上游 <code>${esc(p.backends.target)}</code>`:''}；其它模型不受影响</div>`;
 }
 async function switchBackend(id){
   const cur=(LAST_PROXY?.backends?.current)||'';

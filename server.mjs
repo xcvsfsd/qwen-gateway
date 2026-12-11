@@ -947,7 +947,9 @@ async function proxyInfo() {
       },
       // 两条后端的状态并排给面板：当前在用哪条、另一条通不通
       backends: {
-        current: h.go?.step5_route || '',
+        // 切的是 qwen3.8-flash 转 deepseek 那条线（日常主力），不是 step-5
+        current: h.go?.qwen38_route || 'qwenwork',
+        target: h.go?.qwen38_target || '',
         qwenwork: { ok: true, base: h.go?.qw_gateway || '', label: '千问办公' },
         workbuddy: { ...(await wbInfo()), label: 'WorkBuddy' },
       },
