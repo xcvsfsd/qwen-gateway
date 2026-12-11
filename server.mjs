@@ -721,7 +721,15 @@ async function fetchGoUsage(key) {
 }
 
 async function goQuota(force = false) {
-  if (!force && goQuotaCache.data && Date.now() - goQuotaCache.at < (goQuotaCache.data.ok ? GO_QUOTA_MS : 60 * 1000)) return goQuotaCache.data
+  // 不加 force 时**永远**只返回缓存，哪怕已经过期。
+  // 原来这里是「缓存未过期就返回」，过期就顺着往下打上游——于是刷新页面时
+  // 只要距上次拉取超过 GO_QUOTA_MS，GET /admin/api/go 就会偷偷打一次上游，
+  // 和「只有点按钮才查」的约定矛盾。
+  // 过期由前端在卡片上标「多久前刷新」，让用户自己决定要不要点。
+  if (!force) {
+    if (goQuotaCache.data) return { ...goQuotaCache.data, stale: true, cachedAt: goQuotaCache.at }
+    return { ok: false, stale: true, error: '还没拉取过，点「刷新」获取' }
+  }
   const key = openCodeGoKey()
   if (!key) {
     goQuotaCache = { at: Date.now(), data: { ok: false, error: '未找到 opencode-go 凭据', at: Date.now() } }
@@ -738,7 +746,7 @@ async function goQuota(force = false) {
         status: w.status || '',
       }))
     if (!windows.length) throw new Error('响应里没有额度窗口')
-    goQuotaCache = { at: Date.now(), data: { ok: true, windows, at: Date.now() } }
+    goQuotaCache = { at: Date.now(), data: { ok: true, windows, at: Date.now(), cachedAt: Date.now() } }
   } catch (e) {
     goQuotaCache = { at: Date.now(), data: { ok: false, error: redact(e.message || String(e)), at: Date.now() } }
   }
@@ -995,6 +1003,9 @@ const server = http.createServer(async (req, res) => {
           runtime: { ok: rt.ok, error: rt.error, version: rt.version, releaseVersion: rt.releaseVersion, sha256: rt.sha256, bytes: rt.bytes, wasmPath: rt.wasmPath },
           // 上次请求异常时的余额诊断（只在失败后触发，不是轮询）。没有就是 null。
           diagnosis: lastDiagnosis,
+          // 上次真的向 QW 查余额的时间（0 = 本次启动还没查过）。
+          // 面板据此显示「N 分钟前刷新」，页面刷新后也不会丢。
+          quotaCheckedAt: quotaTouch.at || 0,
           // 主力号始终排第一位（面板按这个顺序渲染，避免手动切换后看起来“又切回去了”）
           accounts: [...state.accounts].sort((a, b) =>
             (a.id === (primary?.id) ? -1 : 0) - (b.id === (primary?.id) ? -1 : 0)
@@ -1131,12 +1142,8 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'go' && req.method === 'GET') {
         // 只有显式 force=1（点「刷新」按钮）才真的打上游；
-        // 否则返回上一次缓存，没有缓存就直接说「还没拉过」，不去偷偷拉。
-        const force = url.searchParams.get('force') === '1'
-        if (!force && !goQuotaCache.data) {
-          return json(res, 200, { ok: false, stale: true, error: '还没拉取过，点「刷新」获取' })
-        }
-        return json(res, 200, await goQuota(force))
+        // 否则 goQuota 只回缓存（过期也回，由前端标「多久前刷新」）。
+        return json(res, 200, await goQuota(url.searchParams.get('force') === '1'))
       }
 
       if (action === 'proxy' && req.method === 'GET') {

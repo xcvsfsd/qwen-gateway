@@ -466,6 +466,11 @@ async function loadAccounts(force){
   const st=await api('state'+(force?'?refresh=1':''));
   LAST_STATE=st;                       // 供 manualRefresh 判断刷新是否真的完成
   const accs=st.accounts||[];
+  // 账号余额的真实刷新时间取各号 lastRefresh 的最大值：
+  // 这是持久化在 state.json 里的，页面刷新后仍能显示「N 分钟前刷新」，
+  // 而不是退回「未手动刷新」让人以为从没查过。
+  const newestAcc=Math.max(0,...accs.map(a=>Number(a.lastRefresh)||0));
+  if(newestAcc) MANUAL_AT.acc=newestAcc;
   // 颜色固定：已分配的不动，新账号在空闲色里按名字顺序取一个；
   // 这样主力换位、列表重排都不会让账号变色，也不会两个号撞色。
   accs.forEach(a=>{if(a.email)ACC_NAME[a.email]=dispName(a)});
@@ -891,6 +896,8 @@ let GO_SIG='';
 async function loadGo(force){
   // 同理：只有点「刷新」才 force=1 真打上游，否则用服务端缓存。
   const g=await api('go'+(force?'?force=1':''));
+  // 服务端回了缓存的真实拉取时间：用它显示年龄，页面刷新后也不会变成「未手动刷新」
+  if(g.cachedAt) MANUAL_AT.go=Number(g.cachedAt)||MANUAL_AT.go;
   const sig=JSON.stringify(g);
   if(sig!==GO_SIG){
     GO_SIG=sig;
@@ -910,6 +917,7 @@ async function loadGo(force){
     }
   }
   checkGoAlerts(g);
+  renderRefreshAge();
 }
 
 // OpenCode Go 订阅额度的异常：读不到、某窗口快满/已满。
