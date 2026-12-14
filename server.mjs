@@ -1129,6 +1129,8 @@ function lookupSessionTitles(ids) {
 // 凭据以 OpenCode 的 credential 表为准（auth.json 是旧格式，可能已过期）。
 const OC_DB = process.env.OPENCODE_DB || path.join(os.homedir(), '.local/share/opencode/opencode.db')
 const OC_AUTH = process.env.OPENCODE_AUTH || path.join(os.homedir(), '.local/share/opencode/auth.json')
+// OpenCode 客户端配置：provider.models[].limit.context 取直连模型的上下文窗口
+const OC_CONFIG = process.env.OPENCODE_CONFIG || path.join(os.homedir(), '.config/opencode/opencode.json')
 // ---------- 大会话缓存失效拦截（prefix-guard）----------
 // 思路见 lib/cache-guard.mjs：拿前缀指纹跟同会话上一轮比，判断这一轮是否注定全冷。
 //
@@ -1398,10 +1400,41 @@ const CTX_WINDOWS = (() => {
   try {
     for (const [k, v] of Object.entries(MODELS)) if (v?.limit?.context) m[k] = v.limit.context
   } catch {}
+  // 直连模型（不经反代，如 teleai 的 Xing4.1-Preview）的窗口从 OpenCode 配置取：
+  // 配置带 JS 注释不是合法 JSON，先按字符串状态剥掉注释再 parse，避开 URL 里的 //
+  try {
+    const raw = readFileSync(OC_CONFIG, 'utf8')
+    const clean = stripJsonComments(raw)
+    const cfg = JSON.parse(clean)
+    for (const prov of Object.values(cfg?.provider || {})) {
+      for (const [name, mo] of Object.entries(prov?.models || {})) {
+        const ctx = mo?.limit?.context
+        if (Number.isFinite(ctx) && ctx > 0) m[name] = ctx
+      }
+    }
+  } catch {}
   for (const k of ['muse-spark-1.3-contributor', 'muse-spark-1.2-contributor', 'muse-spark-1.1', 'muse-spark-1.2', 'muse-spark-1.3',
     'muse-wonder-1.0', 'muse-ember-1.1', 'muse-ember-1.0', 'muse-ember-1.1-free', 'deepseek-v4.1-flash']) m[k] = 1048576
   return m
 })()
+
+// 剥掉 JS 行注释（// ...）再 JSON.parse：opencode.json 里 URL 含 //，不能裸正则删
+function stripJsonComments(text) {
+  let out = '', inStr = false, esc = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+    } else if (ch === '"') { inStr = true; out += ch }
+    else if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++
+    } else out += ch
+  }
+  return out
+}
 
 async function museGet(path, ms = 3000) {
   const r = await fetch(MUSE_BASE + path, { signal: AbortSignal.timeout(ms) })
@@ -1446,6 +1479,120 @@ function ctxPressure(recent) {
   return out
 }
 
+// ---------- 最近请求：以 OpenCode 库 session_message 为基础，muse 补充 ----------
+// 库每轮一条、天然无重复；代理行只用来补库没有的实时指标（字节/首字/走向/结果）。
+// 匹配规则：同会话 + 同模型 + 60s 内 + prompt token 数一致。大上下文请求 muse 转发完
+// 到客户端落库要滞后 5~35s（实测），只看时间会漏配；token 量逐条不同，不会误配。
+// 库以外的代理行（失败/中断，DB 里根本没有这一轮）单独补回，保证失败不丢。
+const pad2 = (n) => String(n).padStart(2, '0')
+const stampMs = (ms) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+async function ocClientRecent(museRows) {
+  let db = null
+  try {
+    db = new DatabaseSync(OC_DB, { readOnly: true })
+    const since = Date.now() - 6 * 60 * 60 * 1000 // 面板窗口远小于 6h，够用即可
+    let rows
+    try {
+      // 新库 session_message；老库 message（字段同为 data）
+      rows = db.prepare(`
+        select session_id, seq, time_created, data from session_message
+        where type = 'assistant' and time_created > ?
+        order by time_created desc limit 400
+      `).all(since)
+    } catch {
+      rows = db.prepare(`
+        select session_id, id as seq, time_created, data from message
+        where json_extract(data, '$.role') = 'assistant' and time_created > ?
+        order by time_created desc limit 400
+      `).all(since)
+    }
+    // muse 行索引：session -> [{ms, pt, model, row}]
+    const museIdx = new Map()
+    for (const r of museRows || []) {
+      if (!r.session) continue
+      const arr = museIdx.get(r.session)
+      const item = { ms: Number(r.at_ms) || 0, pt: Number(r.prompt_tokens) || 0, model: r.model || '', row: r }
+      if (arr) arr.push(item)
+      else museIdx.set(r.session, [item])
+    }
+    const matched = new Set() // 已配上库行的 muse 行（对象引用）
+    // muse 侧只保留最近 200 条（RECENT_MAX），比库窗口短。库行比它更老时
+    // muse 侧已经没有对应记录了，无法判断走没走代理——按代理窗口截断，
+    // 与旧「合并」行为一致（更老的记录两边都看不到）。
+    let museCutoff = Infinity
+    for (const r of museRows || []) {
+      const ms = Number(r.at_ms) || 0
+      if (ms && ms < museCutoff) museCutoff = ms
+    }
+    const cutoff = Number.isFinite(museCutoff) ? museCutoff : since
+    const out = []
+    for (const row of rows) {
+      let j
+      try { j = JSON.parse(row.data) } catch { continue }
+      const model = j?.model?.id
+      if (!model || !row.session_id) continue
+      const t = j.time || {}
+      const created = Number(t.created) || row.time_created
+      const completed = Number(t.completed) || 0
+      if (!completed || completed < since || completed < cutoff) continue
+      const tk = j.tokens || {}
+      const cached = Number(tk.cache?.read) || 0
+      const input = Number(tk.input) || 0
+      const output = Number(tk.output || 0) + Number(tk.reasoning || 0)
+      const pt = input + cached
+      // 找代理行补充实时指标（字节/首字/走向/结果）
+      let sup = null
+      for (const m of museIdx.get(row.session_id) || []) {
+        if (matched.has(m.row)) continue
+        if (m.model === model && Math.abs(m.ms - completed) < 60000
+          && Math.abs(m.pt - pt) <= Math.max(2, Math.round(pt * 0.01))) { sup = m; break }
+      }
+      if (sup) matched.add(sup.row)
+      out.push({
+        sid: 'oc-' + row.seq, at: stampMs(completed), at_ms: completed,
+        path: sup ? (sup.row.path || '') : '', model, client_model: model,
+        account: sup ? (sup.row.account || '') : (j.model?.providerID || ''),
+        route: sup ? (sup.row.route || '') : 'oc-direct',
+        outcome: sup ? (sup.row.outcome || '') : 'ok',
+        total_s: sup ? (sup.row.total_s ?? ((completed - created) / 1000)) : Math.max(0, (completed - created) / 1000),
+        first_ms: sup ? (sup.row.first_ms ?? null) : (Number(t.firstToken) > created ? Number(t.firstToken) - created : null),
+        bytes: sup ? (sup.row.bytes ?? null) : null,
+        size: sup ? (sup.row.size ?? null) : null,
+        error: sup ? (sup.row.error || '') : '',
+        prompt_tokens: pt, cached_tokens: cached, completion_tokens: output,
+        session: row.session_id,
+        oc_cost: Number.isFinite(j.cost) ? j.cost : null,
+      })
+    }
+    // 库以外的代理行：失败/中断（error 非空或 warn）补回，DB 里没有这一轮
+    for (const r of museRows || []) {
+      if (matched.has(r)) continue
+      if (!r.error && r.outcome !== 'warn') continue
+      const ts = Number(r.at_ms) || 0
+      if (ts < since) continue
+      out.push({
+        sid: 'oc-' + r.sid, at: stampMs(ts), at_ms: ts,
+        path: r.path || '', model: r.model || '', client_model: r.client_model || r.model || '',
+        account: r.account || '', route: r.route || '', outcome: r.outcome || '',
+        total_s: r.total_s ?? 0, first_ms: r.first_ms ?? null,
+        bytes: r.bytes ?? 0, size: r.size ?? 0, error: r.error || '',
+        prompt_tokens: r.prompt_tokens ?? null, cached_tokens: r.cached_tokens ?? null,
+        completion_tokens: r.completion_tokens ?? null,
+        session: r.session || '', oc_cost: null,
+      })
+    }
+    return out
+  } catch {
+    // 库读不到时退回纯 muse 行，保证面板不空
+    return (museRows || []).map(r => ({ ...r, sid: 'm-' + r.sid }))
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
 async function proxyInfo() {
   if (proxyCache.data && Date.now() - proxyCache.at < 800) return proxyCache.data
   let info
@@ -1462,8 +1609,12 @@ async function proxyInfo() {
       } catch {}
     }
     const t = h.traffic || {}
+    // 最近请求以 OpenCode 库为基础（每轮一行、天然无重复），muse 行补充实时指标，
+    // 库以外的失败/中断代理行也补回。window30 只算匹配到代理的行（反代口径）。
+    const museRows = h.requests?.recent || []
+    const recentAll = await ocClientRecent(museRows)
     // 先把会话 id 批量补上标题与累计用量（查不到的下一轮再试，不阻塞本次响应）
-    const sessionIds = (h.requests?.recent || []).map(r => r.session)
+    const sessionIds = [...new Set(recentAll.map(r => r.session).filter(Boolean))]
     lookupSessionTitles(sessionIds)
     lookupSessionTotals(sessionIds)
     const fx = (await currentFx()).value
@@ -1495,11 +1646,16 @@ async function proxyInfo() {
       pressure: ctxPressure(h.requests?.recent || []),
       // 后端选择只看网关自己的 state.backend（面板从 /admin/api/state 拿），
       // 这里不再拼 backends，避免两处口径打架。
-      recent: (h.requests?.recent || []).slice(0, 200).map(r => {
-        // 走 QW 网关的按人民币直计，直连的按美元标价 × 汇率。
-        // 两者价目表完全不同，混用会差好几倍（QW 实际按 deepseek-flash 的人民币价计费）。
-        const isQw = r.route === 'go-qwenwork' || r.route === 'step-qwenwork'
-        const cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx, { qw: isQw })
+      recent: recentAll.map(r => {
+        // 统一按 opencode-go 标准标价（USD × 汇率）；客户端直连行优先用库里官方折后 cost。
+        // 不再区分 QW 积分人民币表——用户口径：都按标准价，跨后端可直接比较。
+        let cost = null
+        if (r.route === 'oc-direct' && r.oc_cost != null) {
+          const usd = Number(r.oc_cost)
+          cost = { usd, cny: usd * fx, miss: Math.max(0, (Number(r.prompt_tokens) || 0) - (Number(r.cached_tokens) || 0)) }
+        } else {
+          cost = costOf(r.model, r.prompt_tokens, r.cached_tokens, r.completion_tokens, fx)
+        }
         return {
           sid: r.sid, at: r.at, atMs: Number(r.at_ms) || Date.parse(String(r.at || '').replace(' ', 'T')) || 0, path: r.path || '', model: r.model || '', clientModel: r.client_model || r.model || '',
           account: r.account || '', route: r.route || '', outcome: r.outcome || '',

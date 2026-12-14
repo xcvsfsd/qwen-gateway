@@ -60,6 +60,9 @@ th.r,td.r{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
 th.c,td.c{text-align:center;white-space:nowrap}
 td.mono{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
 .mut{color:#9a9484}
+/* 客户端直连行（不经反代）：弱化配色 + 小徽标，和走代理的行区分开 */
+tr.direct td{opacity:.72}
+.oc-direct-tag{font-size:10px;color:#9a9484;border:1px solid #4a463c;border-radius:4px;padding:0 4px;margin-left:6px;vertical-align:1px}
 td.dim{color:#6f6a5e}
 .rt{display:inline-block;padding:0 7px;border-radius:6px;font-size:12px;line-height:1.7;font-variant-numeric:tabular-nums}
 .rt-qw{background:#2c2117;color:#e8a87c}
@@ -1009,10 +1012,17 @@ function routeLabel(r){
   // 走 WorkBuddy 的请求：网关会把账号标成 workbuddy，路由上单独显示 wb
   if(acc==='workbuddy') return {text:'wb',kind:'gopx'};
   const qw=acc?`qwen-${acc.replace(/^qwen-/i,'')}`:'qwen';
-  // 走 QW 网关的（qwen/step 两线都算）→ qwen-账号
-  if(route==='go-qwenwork'||route==='step-qwenwork') return {text:qw,kind:'qw'};
+  // 走 QW 网关的（qwen/step 两线都算）→ qwen-账号。
+  // 注意：go-qwenwork 只是 muse-proxy「转给本地网关」的标记，真实出口由网关 backend 决定。
+  if(route==='go-qwenwork'||route==='step-qwenwork'){
+    if(LAST_BACKEND==='opencode') return {text:'直连',kind:'gopx'};
+    if(LAST_BACKEND==='workbuddy') return {text:'wb',kind:'gopx'};
+    return {text:qw,kind:'qw'};
+  }
   // 其余只分「直连」和「经代理」两类，跟用户口径一致
   if(route==='proxy') return {text:path.startsWith('/zen/go')?'go-proxy':'proxy',kind:'gopx'};
+  // 客户端直连 opencode.ai（不经反代）：单独标「直连」
+  if(route==='oc-direct') return {text:'直连',kind:'gopx'};
   if(route==='go-stepcode'||route==='go-workbuddy'||route==='go-direct'||route==='go-trans')
     return {text:route,kind:'go'};
   if(path.startsWith('/zen/go')) return {text:'go',kind:'go'};
@@ -1169,9 +1179,10 @@ function renderRequests(p){
       const ttft = r.firstMs!=null?durFmt(r.firstMs):'—';
       const ttftHot=Number(r.firstMs)>=TH.ttft;
       const durHot=Number(r.ms)>=TH.dur;
-      return `<tr${hl}${r.error?` title="${esc(r.error)}"`:''}>
+      const direct=r.route==='oc-direct';
+      return `<tr${hl}${direct?' class="direct"':''}${r.error?` title="${esc(r.error)}"`:''}>
         <td class="l mut">${esc((r.at||'').slice(11,16)||'—')}</td>
-        <td class="l mono">${modelCell(r)}</td>
+        <td class="l mono">${modelCell(r)}${direct?'<span class="oc-direct-tag" title="客户端直连 opencode.ai，未走反代">直连</span>':''}</td>
         <td class="r">${ctxCell(r)}</td>
         <td class="r">${cacheCell(r)}</td>
         <td class="r">${priceCell(r)}</td>
