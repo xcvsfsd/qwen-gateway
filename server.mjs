@@ -1,16 +1,15 @@
 // QwenWork Gateway — 千问办公 → OpenAI 兼容网关
 // 基于 tianyn1990/qwenwork-magpie (MIT) 的 lib/ 实现，去掉 Magpie 宿主依赖，改为独立服务 + 管理后台。
 import http from 'node:http'
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync, openSync, closeSync, chmodSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, statSync, chmodSync } from 'node:fs'
 import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
 import { GATEWAY, MODELS, FALLBACK_VERSION, FALLBACK_RELEASE } from './lib/constants.mjs'
-import { startLogin, pollLogin, finishLogin, getAccount, renewAuth, quotaForMagpie } from './lib/account.mjs'
+import { startLogin, pollLogin, finishLogin, getAccount, renewAuth } from './lib/account.mjs'
 import { chatResponse } from './lib/chat.mjs'
 import { prepareQwenworkInfer } from './lib/wasm.mjs'
 import { deriveMachineId, deviceProfile, newSalt } from './lib/fingerprint.mjs'
@@ -20,14 +19,17 @@ import {
   createModelCooldowns, pickAccount as pickAccountFor, finalError,
 } from './lib/cooldown.mjs'
 import { priceOf, DEFAULT_FX, creditCnyOf, qwPriceCnyOf } from './lib/pricing.mjs'
-import { judgeCache, rememberFingerprint, prefixFingerprint, roughTokens } from './lib/cache-guard.mjs'
+import { judgeCache, rememberFingerprint } from './lib/cache-guard.mjs'
+import { initClash } from './lib/clash.mjs'
+import { passthroughHeaders, responseHeaders, readAll, requestUpstream } from './lib/proxy-upstream.mjs'
+import { isRegionError, explainUpstream } from './lib/proxy-errors.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const DATA = path.join(ROOT, 'data')
 const STATE_FILE = path.join(DATA, 'state.json')
 const LOG_FILE = path.join(DATA, 'logs.jsonl')
 const WASM_FILE = process.env.QWENWORK_WASM_PATH || path.join(ROOT, 'qoder_auth_wasm_bg.wasm')
-const PORT = Number(process.env.PORT || 4021)
+const PORT = Number(process.env.PORT || 8788)
 
 // 本网关只做 DeepSeek Flash 的反代：对外名 deepseek-v4.1-flash（兼容旧名 deepseek-flash），
 // 映射到上游键 deepseek-flash（DeepSeek 官方没改名，1017 是快照版本号）。
@@ -43,7 +45,7 @@ function resolveModel(name) {
   if (!name || typeof name !== 'string') return null
   let n = name.trim()
   // 客户端可能带 provider 前缀（opencode-go/deepseek-v4.1-flash）。
-  // 8788 正常会先剥掉，但直连网关的客户端不一定，这里兜一层。
+  // 直连的客户端可能带 provider 前缀，这里兜一层。
   const slash = n.indexOf('/')
   if (slash > 0) {
     const short = n.slice(slash + 1)
@@ -396,7 +398,6 @@ async function readWithTimeout(reader) {
 // 失败后补刷只在真出问题时发生，既能查清原因，又不制造无谓的探测。
 const DIAG_COOLDOWN_MS = Math.max(0, Number(process.env.QW_DIAG_COOLDOWN_MS || 60 * 1000))
 const diagAt = new Map()   // accId -> 上次诊断时间，避免一个号连续失败时反复查
-let lastDiagnosis = null   // 面板据此提示「上次异常的原因」
 
 // 哪些错误值得花一次上游请求去确认余额
 function worthDiagnosing(status, message) {
@@ -430,7 +431,6 @@ async function diagnoseOnFailure(acc, status, message, model) {
       : (after != null && before != null && after < before - 0.5) ? 'quota_dropped'
       : 'quota_ok',
   }
-  lastDiagnosis = diag
   log({ type: 'diagnose', ...diag })
   // 余额确实低于预扣线：立刻把状态标对，后续选号会跳过它
   if (diag.verdict === 'quota_low' && acc.status !== 'quota_exhausted') {
@@ -626,8 +626,8 @@ async function handleViaOpencode(req, res, key, body, publicModel) {
   }
 }
 
-async function handleChat(req, res, key) {
-  let body = await readBody(req)
+async function handleChat(req, res, key, bodyOverride) {
+  let body = bodyOverride !== undefined ? bodyOverride : await readBody(req)
   req._gwSize = JSON.stringify(body || {}).length
   const hit = resolveModel(body?.model)
   // 本网关只做 DeepSeek Flash 的反代；其它模型一律由 muse-proxy 直连/走出口代理。
@@ -755,9 +755,6 @@ async function handleChat(req, res, key) {
   }
 }
 
-// ---------- 模型代理层（muse-proxy，127.0.0.1:8788）----------
-// 只做只读聚合 + 两个运维动作，代理本身仍是独立进程（重写运行时代价大）。
-const MUSE_BASE = process.env.MUSE_PROXY_BASE || 'http://127.0.0.1:8788'
 // ---------- OpenCode Go 额度（直连 opencode.ai 的订阅窗口）----------
 // 凭据以 OpenCode 的 credential 表为准（auth.json 是旧格式，可能已过期）。
 const OC_DB = process.env.OPENCODE_DB || path.join(os.homedir(), '.local/share/opencode/opencode.db')
@@ -814,10 +811,6 @@ function priceCnyPerK(publicModel) {
   const p = priceOf(publicModel)
   return p ? (p.input / 1000) * DEFAULT_FX : null
 }
-const GO_USAGE_URL = process.env.OPENCODE_GO_USAGE_URL || 'https://opencode.ai/zen/go/v1/usage'
-const GO_QUOTA_MS = Math.max(0, Number(process.env.QW_GO_QUOTA_MS || 5 * 60 * 1000))
-let goQuotaCache = { at: 0, data: null }
-
 function openCodeGoKey() {
   // Go 额度用的 key 一律跟随 OpenCode 自己的凭据（sqlite credential 表，兜底 auth.json）：
   // OpenCode 续期/换 key 时这张表就更新，网关不用另存一份，也没有"用户忘了同步"的分叉。
@@ -840,63 +833,9 @@ function openCodeGoKey() {
   return null
 }
 
-// 直连可能偶发断（跨境线路），失败时退回走 muse-proxy 的同一路径（它经出口代理转发）
-async function fetchGoUsage(key) {
-  const headers = { Accept: 'application/json', Authorization: 'Bearer ' + key, 'User-Agent': 'qw-gateway' }
-  let lastErr = null
-  for (const url of [GO_USAGE_URL, MUSE_BASE + '/zen/go/v1/usage']) {
-    for (let i = 0; i < 2; i++) {
-      try {
-        const r = await fetch(url, { headers, signal: AbortSignal.timeout(12000) })
-        if (!r.ok) throw new Error('HTTP ' + r.status)
-        return await r.json()
-      } catch (e) { lastErr = e }
-    }
-  }
-  throw lastErr || new Error('fetch failed')
-}
-
-async function goQuota(force = false) {
-  // 不加 force 时**永远**只返回缓存，哪怕已经过期。
-  // 原来这里是「缓存未过期就返回」，过期就顺着往下打上游——于是刷新页面时
-  // 只要距上次拉取超过 GO_QUOTA_MS，GET /admin/api/go 就会偷偷打一次上游，
-  // 和「只有点按钮才查」的约定矛盾。
-  // 过期由前端在卡片上标「多久前刷新」，让用户自己决定要不要点。
-  if (!force) {
-    if (goQuotaCache.data) return { ...goQuotaCache.data, stale: true, cachedAt: goQuotaCache.at }
-    return { ok: false, stale: true, error: '还没拉取过，点「刷新」获取' }
-  }
-  const key = openCodeGoKey()
-  if (!key) {
-    goQuotaCache = { at: Date.now(), data: { ok: false, error: '未找到 opencode-go 凭据（先在 OpenCode 里登录 Go 订阅）', at: Date.now() } }
-    return goQuotaCache.data
-  }
-  try {
-    const u = (await fetchGoUsage(key))?.usage || {}
-    const windows = [['5h', '5 小时', u.rolling], ['week', '本周', u.weekly], ['month', '本月', u.monthly]]
-      .filter(([, , w]) => w && typeof w.percent === 'number')
-      .map(([id, label, w]) => ({
-        id, label,
-        percent: Math.max(0, Math.min(100, Number(w.percent))),
-        resetAt: Date.parse(w.resetsAt) || null,
-        status: w.status || '',
-      }))
-    if (!windows.length) throw new Error('响应里没有额度窗口')
-    goQuotaCache = { at: Date.now(), data: { ok: true, windows, at: Date.now(), cachedAt: Date.now() } }
-  } catch (e) {
-    goQuotaCache = { at: Date.now(), data: { ok: false, error: redact(e.message || String(e)), at: Date.now() } }
-  }
-  return goQuotaCache.data
-}
-
-// 托管 muse-proxy：一个 systemd 单元管两个进程。
-// 代理是 OpenCode 的唯一入口（8788），网关只负责拉起/重拉；健康检查以 /__health 为准。
-const MUSE_BIN = process.env.MUSE_PROXY_BIN || path.join(os.homedir(), '.local/bin/muse-proxy')
+// ---------- 合并后的模型代理（原 muse-proxy）----------
+// 单一进程同时提供 8788 代理入口与 /admin/api；不再有独立 Python 子进程或 3001 端口。
 const MUSE_ENV_FILE = process.env.MUSE_PROXY_ENV_FILE || path.join(os.homedir(), '.config/muse-proxy/env')
-const MUSE_LOG = process.env.MUSE_PROXY_LOG || path.join(os.homedir(), '.local/share/muse-proxy.log')
-let museChild = null
-let museStopping = false
-
 function readEnvFile(file) {
   const out = {}
   try {
@@ -934,91 +873,97 @@ function writeEnvPatch(file, patch) {
   for (const [k, v] of Object.entries(patch)) {
     if (!done.has(k)) out.push(`${k}=${v}`)
   }
-  try {
-    mkdirSync(path.dirname(file), { recursive: true })
-  } catch {}
+  try { mkdirSync(path.dirname(file), { recursive: true }) } catch {}
   writeFileSync(file, out.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', { mode: 0o600 })
 }
 
-async function museUp(ms = 2000) {
-  try {
-    const r = await fetch(MUSE_BASE + '/__health', { signal: AbortSignal.timeout(ms) })
-    return r.ok
-  } catch { return false }
+const PROXY_ENV = readEnvFile(MUSE_ENV_FILE)
+const penv = (k, d = '') => {
+  const v = process.env[k] ?? PROXY_ENV[k]
+  return v === undefined || v === '' ? d : v
+}
+const penvInt = (k, d) => {
+  const n = Number(penv(k, ''))
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : d
+}
+const penvList = (k, d) => String(penv(k, d)).split(',').map((s) => s.trim()).filter(Boolean)
+const penvFlag = (k, d) => {
+  const v = penv(k, '')
+  if (!v) return d
+  return !['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase())
 }
 
-function startMuse() {
-  if (museStopping || museChild) return
-  if (!existsSync(MUSE_BIN)) { log({ type: 'muse_spawn', ok: false, error: '缺少 ' + MUSE_BIN }); return }
-  let fd = 'ignore'
-  try { fd = openSync(MUSE_LOG, 'a') } catch {}
-  let child
-  try {
-    child = spawn(MUSE_BIN, [], { env: { ...process.env, ...readEnvFile(MUSE_ENV_FILE) }, stdio: ['ignore', fd, fd] })
-  } catch (e) {
-    log({ type: 'muse_spawn', ok: false, error: redact(e.message) })
-    return
-  }
-  museChild = child
-  log({ type: 'muse_spawn', pid: child.pid })
-  child.on('error', e => log({ type: 'muse_spawn', ok: false, error: redact(e.message) }))
-  child.on('exit', (code, signal) => {
-    museChild = null
-    if (fd !== 'ignore') { try { closeSync(fd) } catch {} }
-    if (museStopping) return
-    log({ type: 'muse_exit', code, signal })
-    setTimeout(startMuse, 3000).unref()
+
+const UPSTREAM_HOST = penv('MUSE_PROXY_UPSTREAM', 'opencode.ai')
+const PROXY_PREFIXES = penvList('MUSE_PROXY_MODEL_PREFIXES', 'muse,beam')
+const HIDE_MODELS = penvList('MUSE_PROXY_HIDE_MODELS', 'qwen3.8-flash')
+const PROXY_TIMEOUTS = {
+  connect: penvInt('MUSE_PROXY_CONNECT_TIMEOUT', 8),
+  firstByte: penvInt('MUSE_PROXY_FIRST_TIMEOUT', 60),
+  streamIdle: penvInt('MUSE_PROXY_IDLE_TIMEOUT', 180),
+}
+const proxyRuntime = {
+  http: penv('MUSE_PROXY_HTTP', ''),
+  ctl: penv('MUSE_PROXY_CTL', ''),
+  ctlSecretFile: penv('MUSE_PROXY_CTL_SECRET_FILE', path.join(os.homedir(), '.config', 'clash-ctl', 'secret')),
+  preferredNodes: penvList('MUSE_PROXY_NODES', '🇺🇸美国01|流媒体|0.1x,🇬🇧英国伦敦01|流媒体|0.1x,🇸🇬新加坡专线01|BGP|流媒体,🇯🇵日本高速01|BGP|CUCM'),
+  blockedKeywords: penvList('MUSE_PROXY_BLOCK_NODES', '香港,hong kong,hongkong,台湾,taiwan').map((s) => s.toLowerCase()),
+  autoswitch: penvFlag('MUSE_PROXY_AUTOSWITCH', true),
+  testUrl: penv('MUSE_PROXY_CLASH_TEST_URL', 'http://cp.cloudflare.com/generate_204'),
+  testTimeoutMs: penvInt('MUSE_PROXY_CLASH_TEST_TIMEOUT', 4) * 1000,
+  topN: penvInt('MUSE_PROXY_CLASH_TOP_N', 5),
+}
+function makeClash() {
+  return initClash({
+    ctl: proxyRuntime.ctl,
+    secretFile: proxyRuntime.ctlSecretFile,
+    upstream: UPSTREAM_HOST,
+    proxy: proxyRuntime.http,
+    preferredNodes: proxyRuntime.preferredNodes,
+    blockedKeywords: proxyRuntime.blockedKeywords,
+    testUrl: proxyRuntime.testUrl,
+    testTimeoutMs: proxyRuntime.testTimeoutMs,
+    topN: proxyRuntime.topN,
+    autoswitch: proxyRuntime.autoswitch,
+    log: (m) => log({ type: 'proxy', message: m }),
   })
 }
-
-async function restartMuse(waitMs = 10000) {
-  if (museChild) {
-    museChild.kill('SIGTERM')
-    for (let i = 0; i < 25 && museChild; i++) await new Promise(r => setTimeout(r, 200))
-    if (museChild) museChild.kill('SIGKILL')
-  }
-  museStopping = false
-  startMuse()
-  const deadline = Date.now() + waitMs
-  while (Date.now() < deadline) {
-    if (await museUp(1500)) { proxyCache = { at: 0, data: null }; return true }
-    await new Promise(r => setTimeout(r, 400))
-  }
-  return false
-}
-
-// 看门狗：代理没起来就补拉（systemd 只有一个单元，进程由这里托管）
-setInterval(async () => {
-  if (museStopping || museChild) return
-  if (!(await museUp(2000))) startMuse()
-}, 15000).unref()
-
-
+let clash = makeClash()
 let proxyCache = { at: 0, data: null }
-
-async function museGet(path, ms = 3000) {
-  const r = await fetch(MUSE_BASE + path, { signal: AbortSignal.timeout(ms) })
-  if (!r.ok) throw new Error('HTTP ' + r.status)
-  return r.json()
+let LAST_PROXY_ERROR = null
+function noteProxyError(route, p, message) {
+  LAST_PROXY_ERROR = { time: new Date().toISOString(), route, path: p, error: String(message).slice(0, 500) }
+}
+function reloadProxyConfig() {
+  const env = readEnvFile(MUSE_ENV_FILE)
+  const get = (k, d) => { const v = process.env[k] ?? env[k]; return v === undefined || v === '' ? d : v }
+  const getList = (k, d) => String(get(k, d)).split(',').map((s) => s.trim()).filter(Boolean)
+  proxyRuntime.http = get('MUSE_PROXY_HTTP', proxyRuntime.http)
+  proxyRuntime.ctl = get('MUSE_PROXY_CTL', proxyRuntime.ctl)
+  proxyRuntime.preferredNodes = getList('MUSE_PROXY_NODES', proxyRuntime.preferredNodes.join(','))
+  proxyRuntime.blockedKeywords = getList('MUSE_PROXY_BLOCK_NODES', proxyRuntime.blockedKeywords.join(',')).map((s) => s.toLowerCase())
+  proxyRuntime.autoswitch = get('MUSE_PROXY_AUTOSWITCH', proxyRuntime.autoswitch ? '1' : '0').trim().toLowerCase() !== '0'
+  clash = makeClash()
+  proxyCache = { at: 0, data: null }
 }
 
-// 面板只需要节点/出口/控制口，不再拼最近请求、费用与图表数据。
 async function proxyInfo() {
   if (proxyCache.data && Date.now() - proxyCache.at < 800) return proxyCache.data
   let info
   try {
-    const h = await museGet('/__health')
+    await clash.currentGroup(false)
+    const snap = clash.snapshot()
     info = {
       ok: true,
-      base: MUSE_BASE,
-      upstream: h.upstream || '',
-      proxy: h.proxy || '',
-      node: h.autoswitch?.now || '',
-      nodeBlocked: !!h.autoswitch?.now_blocked,
-      ctl: h.autoswitch?.ctl || '',
+      base: `http://127.0.0.1:${PORT}`,
+      upstream: UPSTREAM_HOST,
+      proxy: proxyRuntime.http,
+      node: snap.now || '',
+      nodeBlocked: !!snap.nowBlocked,
+      ctl: proxyRuntime.ctl,
     }
   } catch (e) {
-    info = { ok: false, base: MUSE_BASE, error: redact(e.message) }
+    info = { ok: false, base: `http://127.0.0.1:${PORT}`, error: redact(e.message || String(e)) }
   }
   proxyCache = { at: Date.now(), data: info }
   return info
@@ -1026,23 +971,324 @@ async function proxyInfo() {
 
 async function proxyAction(op) {
   if (op === 'speedtest') {
-    const r = await fetch(MUSE_BASE + '/__clash-refresh', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-      signal: AbortSignal.timeout(120000),
-    }).catch(e => ({ ok: false, status: 0, text: async () => String(e.message) }))
-    const body = await r.text().catch(() => '')
-    if (!r.ok) return { ok: false, error: `测速失败 HTTP ${r.status} ${body.slice(0, 120)}` }
-    let j = null
-    try { j = JSON.parse(body) } catch {}
-    const c = j?.clash || null
+    const r = await clash.clashRefresh()
     proxyCache = { at: 0, data: null }
-    return { ok: true, message: c?.switched_to ? `已切到最快 ${c.switched_to}` : (c?.top?.length ? `已是最快 ${c.top[0].name}` : '测速完成') }
+    if (!r.ok) return { ok: false, error: r.error || '测速失败' }
+    return {
+      ok: true,
+      message: r.switched_to ? `已切到最快 ${r.switched_to}`
+        : (r.top?.length ? `已是最快 ${r.top[0].name}` : '测速完成'),
+    }
   }
   if (op === 'restart') {
-    const ok = await restartMuse()
-    return ok ? { ok: true, message: '代理已重启' } : { ok: false, error: '重启后 8788 仍不可达，见 ~/.local/share/muse-proxy.log' }
+    reloadProxyConfig()
+    await clash.refreshGroup().catch(() => {})
+    return { ok: true, message: '代理配置已重新加载' }
   }
   return { ok: false, error: '未知操作' }
+}
+
+function sendProxyError(res, status, message) {
+  if (res.headersSent) { try { res.end() } catch {} return }
+  const payload = Buffer.from(JSON.stringify({ error: {
+    type: 'muse_proxy_error', code: `muse_proxy_${status}`, message,
+  } }))
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': payload.length,
+    Connection: 'close',
+  })
+  res.end(payload)
+}
+
+async function readRawBody(req, limit = 64 * 1024 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const c of req) {
+    size += c.length
+    if (size > limit) throw new Error('请求体过大')
+    chunks.push(c)
+  }
+  return Buffer.concat(chunks)
+}
+
+const modelShort = (m) => String(m || '').trim().split('/').pop().toLowerCase()
+const isFlashModel = (m) => {
+  const s = modelShort(m)
+  return s === 'deepseek-v4.1-flash' || s === 'deepseek-flash'
+}
+const wantsProxyModel = (m) => {
+  const full = String(m || '').trim().toLowerCase()
+  const short = modelShort(m)
+  return PROXY_PREFIXES.some((p) => {
+    const lp = p.toLowerCase()
+    return full.startsWith(lp) || short.startsWith(lp)
+  })
+}
+const isModelsPath = (p) => String(p || '').split('?')[0].replace(/\/+$/, '').endsWith('/models')
+
+async function handleLocalProxyEndpoint(req, res, url, method) {
+  const p = url.pathname
+  if (p === '/__health') {
+    await clash.currentGroup(false).catch(() => {})
+    const snap = clash.snapshot()
+    return json(res, 200, {
+      ok: true,
+      upstream: UPSTREAM_HOST,
+      proxy: proxyRuntime.http,
+      muse_prefix: PROXY_PREFIXES[0] || 'muse',
+      model_prefixes: PROXY_PREFIXES,
+      go: {
+        qwen38_prefixes: ['deepseek-v4.1-flash', 'deepseek-flash', 'opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-flash'],
+        qwen38_route: state.backend,
+        qwen38_target: 'deepseek-flash',
+        note: 'merged: flash qwenwork 走进程内千问池；backend=opencode 时直连透传 opencode.ai；muse/beam 走出口代理；其余直连',
+        qw_gateway: `http://127.0.0.1:${PORT}`,
+        qw_flash_model: 'deepseek-flash',
+        backend: state.backend,
+      },
+      timeouts: {
+        connect: PROXY_TIMEOUTS.connect,
+        body: 60,
+        first_byte: PROXY_TIMEOUTS.firstByte,
+        stream_idle: PROXY_TIMEOUTS.streamIdle,
+      },
+      preflight: { enabled: false, mode: 'disabled', timeout: 0, interval: 0, ok: true, err: '', runs: 0, failures: 0, last_run: '' },
+      autoswitch: {
+        enabled: proxyRuntime.autoswitch,
+        ctl: proxyRuntime.ctl,
+        nodes: proxyRuntime.preferredNodes,
+        blocked_keywords: proxyRuntime.blockedKeywords,
+        group: snap.group,
+        now: snap.now,
+        now_blocked: !!snap.nowBlocked,
+      },
+      last_error: LAST_PROXY_ERROR,
+      requests: { active: [], recent: [] },
+      usage: { day: '', requests: 0, cold: 0, prompt: 0, cached: 0, completion: 0 },
+      traffic: { up: 0, down: 0, rate: 0, up_muse: 0, down_muse: 0 },
+    })
+  }
+  if (p === '/__switch' && method === 'POST') {
+    let body = {}
+    try { body = await readBody(req) } catch {}
+    const want = String(body?.node || '')
+    const cur = await clash.currentGroup(true)
+    if (!cur.group) return json(res, 502, { ok: false, error: '控制口不可达，找不到策略组' })
+    if (want) {
+      try {
+        const alln = (await clash.ctlCall(`/proxies/${cur.group}`))?.all || []
+        if (!alln.includes(want)) return json(res, 400, { ok: false, error: `组 ${cur.group} 里没有节点 ${want}` })
+        if (clash.nodeBlocked(want)) return json(res, 400, { ok: false, error: `节点 ${want} 已禁用（香港/台湾不可用于 muse）` })
+        await clash.ctlCall(`/proxies/${cur.group}`, { name: want })
+        await clash.refreshGroup().catch(() => {})
+        log({ type: 'proxy_switch', group: cur.group, from: cur.now, to: want })
+        return json(res, 200, { ok: true, from: cur.now, to: want, group: cur.group })
+      } catch (e) {
+        return json(res, 502, { ok: false, error: `换节点失败：${e.message || e}` })
+      }
+    }
+    const node = await clash.switchNode()
+    if (node) return json(res, 200, { ok: true, from: cur.now, to: node, group: cur.group })
+    return json(res, 502, { ok: false, error: '没有可用候选节点', from: cur.now, group: cur.group })
+  }
+  if (p === '/__probe-now' && method === 'POST') {
+    const r = await clash.refreshGroup()
+    return json(res, 200, { ok: true, error: '', group: r.group, now: r.now, blocked: clash.nodeBlocked(r.now), elapsed: 0 })
+  }
+  if (p === '/__clash-refresh' && method === 'POST') {
+    const r = await clash.clashRefresh()
+    proxyCache = { at: 0, data: null }
+    return json(res, r.ok ? 200 : 502, r)
+  }
+  if (p === '/__clash-delay' && method === 'POST') {
+    let body = {}
+    try { body = await readBody(req) } catch {}
+    let name = String(body?.node || '')
+    if (!name) {
+      const cur = await clash.currentGroup(false)
+      name = cur.now || ''
+    }
+    if (!name) return json(res, 502, { ok: false, error: '当前无节点可测' })
+    const delay = await clash.clashDelay(name)
+    if (delay === null) return json(res, 502, { ok: false, node: name, error: '测速失败或超时' })
+    return json(res, 200, { ok: true, node: name, delay_ms: delay })
+  }
+  return false
+}
+
+async function handleProxyRequest(req, res, url) {
+  const method = req.method || 'GET'
+  let pathStr = req.url || '/'
+  let forceDirect = false
+  if (pathStr.startsWith('/__upstream/')) {
+    forceDirect = true
+    pathStr = pathStr.slice('/__upstream'.length)
+  }
+  const t0 = Date.now()
+  let bodyBuf = Buffer.alloc(0)
+  if (!['GET', 'HEAD'].includes(method)) {
+    try {
+      bodyBuf = await readRawBody(req, 64 * 1024 * 1024)
+    } catch (e) {
+      const msg = `读取请求体失败：${e.message || e}`
+      noteProxyError('-', pathStr, msg)
+      return sendProxyError(res, 400, msg)
+    }
+  }
+  let parsed = null
+  if (bodyBuf.length) {
+    try { parsed = JSON.parse(bodyBuf.toString('utf8')) } catch { parsed = null }
+  }
+  const model = parsed && typeof parsed.model === 'string' ? parsed.model : ''
+  if (method === 'POST' && model && HIDE_MODELS.length) {
+    const short = modelShort(model)
+    if (HIDE_MODELS.some((h) => h.toLowerCase() === model.toLowerCase() || h.toLowerCase() === short)) {
+      const msg = `模型 ${model} 已下线，请改用 deepseek-v4.1-flash`
+      noteProxyError('blocked-model', pathStr, msg)
+      return sendProxyError(res, 400, msg)
+    }
+  }
+  const isGoPath = pathStr.startsWith('/zen/go')
+  const isChatPath = /\/chat\/completions(\?|$)/.test(pathStr)
+  const isOtherChatPath = /\/(responses|messages)(\?|$)/.test(pathStr)
+  const isGoChat = isGoPath && method === 'POST' && (isChatPath || isOtherChatPath)
+  const flash = isGoPath && isFlashModel(model)
+  // 1) deepseek flash + qwenwork：直接在本进程走千问池（只支持 chat/completions，不做协议翻译）
+  if (flash && state.backend === 'qwenwork' && isGoChat && !forceDirect) {
+    if (isChatPath) {
+      const out = parsed && typeof parsed === 'object' ? { ...parsed } : {}
+      if (out.stream) {
+        const so = out.stream_options && typeof out.stream_options === 'object' ? out.stream_options : {}
+        so.include_usage = true
+        out.stream_options = so
+      }
+      const key = state.keys.find((k) => k.name === 'muse-proxy' && !k.disabled) || { name: 'muse-proxy' }
+      log({ type: 'proxy_chat', route: 'go-qwenwork', model, bytes: bodyBuf.length })
+      const oldUrl = req.url
+      req.url = '/v1/chat/completions'
+      try {
+        await handleChat(req, res, key, out)
+      } finally {
+        req.url = oldUrl
+      }
+      return
+    }
+    const msg = `当前是千问反代线路，deepseek flash 只支持 /zen/go/v1/chat/completions；${url.pathname} 请切到 opencode 线路`
+    noteProxyError('go-qwenwork', pathStr, msg)
+    return sendProxyError(res, 400, msg)
+  }
+  // 2) 其余：直连或 muse/beam 走出口代理；flash + opencode 原样透传原生协议
+  let viaProxy = !forceDirect && wantsProxyModel(model) && !!proxyRuntime.http
+  const headers = passthroughHeaders(req.headers, UPSTREAM_HOST, bodyBuf.length)
+  log({ type: 'proxy_req', method, path: pathStr, bytes: bodyBuf.length, route: viaProxy ? 'proxy' : 'direct', model })
+  let switched = ''
+  let autoswitched = false
+  let directRetried = false
+  let proxyFallbackTried = false
+  for (;;) {
+    let up
+    try {
+      up = await requestUpstream({
+        host: UPSTREAM_HOST,
+        port: 443,
+        method,
+        path: pathStr,
+        headers,
+        body: bodyBuf.length ? bodyBuf : undefined,
+        viaProxy,
+        proxy: proxyRuntime.http,
+        connectTimeoutMs: PROXY_TIMEOUTS.connect * 1000,
+        firstByteTimeoutMs: PROXY_TIMEOUTS.firstByte * 1000,
+        idleTimeoutMs: PROXY_TIMEOUTS.streamIdle * 1000,
+      })
+    } catch (e) {
+      const msg = e?.message || String(e)
+      log({ type: 'proxy_error', route: viaProxy ? 'proxy' : 'direct', path: pathStr, error: msg })
+      if (viaProxy) {
+        if (!autoswitched) {
+          const node = await clash.switchNode(switched ? [switched] : [])
+          if (node) {
+            autoswitched = true
+            switched = node
+            log({ type: 'proxy_switch', reason: 'connect-fail', to: node, path: pathStr })
+            continue
+          }
+        }
+        if (!proxyFallbackTried) {
+          proxyFallbackTried = true
+          viaProxy = false
+          log({ type: 'proxy_fallback', path: pathStr, error: msg })
+          continue
+        }
+        noteProxyError('direct', pathStr, msg)
+        return sendProxyError(res, /超时/.test(msg) ? 504 : 502, `muse-proxy 连不上上游（代理不可用，直连 ${UPSTREAM_HOST} 也失败）：${msg}；检查 Clash 是否运行、节点是否可用`)
+      }
+      if (!directRetried) {
+        directRetried = true
+        log({ type: 'proxy_retry', route: 'direct', path: pathStr, error: msg })
+        await new Promise((r) => setTimeout(r, 1000))
+        continue
+      }
+      noteProxyError('direct', pathStr, msg)
+      const isTimeout = /超时/.test(msg)
+      return sendProxyError(res, isTimeout ? 504 : 502, `muse-proxy ${isTimeout ? '等待上游首字节' : '直连上游'}失败：${msg}（请求可能已发出，未自动重试）`)
+    }
+    const upRes = up.response
+    const onClose = () => { if (!res.writableEnded) { try { up.abort() } catch {} } }
+    res.once('close', onClose)
+    if (viaProxy && upRes.statusCode === 403) {
+      const raw = await readAll(upRes, 65536).catch(() => Buffer.alloc(0))
+      res.off('close', onClose)
+      if (isRegionError(raw) && !autoswitched) {
+        const node = await clash.switchNode(switched ? [switched] : [])
+        if (node) {
+          autoswitched = true
+          switched = node
+          log({ type: 'proxy_switch', reason: 'region-403', to: node, path: pathStr })
+          continue
+        }
+      }
+      const msg = explainUpstream(403, raw)
+      noteProxyError('proxy', pathStr, msg)
+      return sendProxyError(res, 403, msg)
+    }
+    if (viaProxy && upRes.statusCode >= 400) {
+      const raw = await readAll(upRes, 65536).catch(() => Buffer.alloc(0))
+      res.off('close', onClose)
+      const msg = explainUpstream(upRes.statusCode, raw)
+      noteProxyError('proxy', pathStr, msg)
+      return sendProxyError(res, upRes.statusCode, msg)
+    }
+    if (method === 'GET' && isModelsPath(url.pathname) && upRes.statusCode === 200) {
+      const raw = await readAll(upRes, 4 * 1024 * 1024).catch(() => Buffer.alloc(0))
+      res.off('close', onClose)
+      let out = raw
+      try {
+        const j = JSON.parse(raw.toString('utf8'))
+        if (j && Array.isArray(j.data)) {
+          const hide = new Set(HIDE_MODELS.map((x) => x.toLowerCase()))
+          j.data = j.data.filter((m) => {
+            if (!m || typeof m !== 'object') return true
+            const id = String(m.id || '')
+            return !hide.has(id.toLowerCase()) && !hide.has(id.split('/').pop().toLowerCase())
+          })
+          out = Buffer.from(JSON.stringify(j))
+        }
+      } catch { /* 原样返回 */ }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': out.length })
+      res.end(out)
+      return
+    }
+    res.writeHead(upRes.statusCode, responseHeaders(upRes.headers))
+    upRes.on('error', () => { try { res.end() } catch {} })
+    res.on('error', () => { try { up.abort() } catch {} })
+    upRes.pipe(res)
+    res.once('finish', () => {
+      log({ type: 'proxy_done', method, path: pathStr, status: upRes.statusCode, ms: Date.now() - t0, route: viaProxy ? 'proxy' : 'direct' })
+    })
+    return
+  }
 }
 
 // ---------- 路由 ----------
@@ -1199,12 +1445,6 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true })
       }
 
-      if (action === 'go' && req.method === 'GET') {
-        // 只有显式 force=1（点「刷新」按钮）才真的打上游；
-        // 否则 goQuota 只回缓存（过期也回，由前端标「多久前刷新」）。
-        return json(res, 200, await goQuota(url.searchParams.get('force') === '1'))
-      }
-
       if (action === 'proxy' && req.method === 'GET') {
         return json(res, 200, await proxyInfo())
       }
@@ -1298,9 +1538,10 @@ const server = http.createServer(async (req, res) => {
         try {
           writeEnvPatch(MUSE_ENV_FILE, { [key]: val })
         } catch (e) { return json(res, 500, { ok: false, error: redact(e.message || String(e)) }) }
-        const ok = await restartMuse()
-        log({ type: 'proxy_env', key, ok });
-        return json(res, ok ? 200 : 502, ok ? { ok: true, message: '已写入并重启代理' } : { ok: false, error: '写入成功但代理重启后不可达，见 muse-proxy.log' })
+        reloadProxyConfig()
+        await clash.refreshGroup().catch(() => {})
+        log({ type: 'proxy_env', key, ok: true });
+        return json(res, 200, { ok: true, message: '已写入并生效' })
       }
 
       if (action === 'gateway/restart' && req.method === 'POST') {
@@ -1339,10 +1580,24 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/health') {
       const rt = runtimeInfo()
-      return json(res, 200, { ok: true, wasm: rt.ok, accounts: state.accounts.length, models: Object.keys(PUBLIC_MODELS) })
+      return json(res, 200, {
+        ok: true, wasm: rt.ok, accounts: state.accounts.length,
+        models: Object.keys(PUBLIC_MODELS),
+        backend: state.backend,
+      })
     }
 
-    return json(res, 404, { error: 'not found' })
+    // 原 muse-proxy 的本地运维端点
+    if (p.startsWith('/__')) {
+      if (p === '/__health' || p === '/__switch' || p === '/__probe-now' || p === '/__clash-refresh' || p === '/__clash-delay') {
+        const handled = await handleLocalProxyEndpoint(req, res, url, req.method || 'GET')
+        if (handled !== false) return
+      }
+      return sendProxyError(res, 404, `未知本地端点：${p}`)
+    }
+
+    // 其余路径（/zen/go/*、/models 等）全部按原 muse-proxy 规则转发上游
+    return await handleProxyRequest(req, res, url)
   } catch (error) {
     const e = error instanceof ProviderError ? error : new ProviderError(redact(error.message || 'internal error'), 500)
     if (!res.headersSent) json(res, e.status ?? 500, { error: { message: e.message, type: e.code } })
@@ -1350,7 +1605,7 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
-const HOST = process.env.HOST || '0.0.0.0'
+const HOST = process.env.HOST || '127.0.0.1'
 
 // muse-proxy 专用网关 Key 自检：state 里必须有一把启用的 'muse-proxy' key，
 // 且 ~/.config/muse-proxy/qw-gateway.key 文件内容与之完全一致（代理靠它调网关 /v1）。
@@ -1376,21 +1631,20 @@ function ensureMuseProxyKey() {
   }
 }
 
-// 先确保 8788 没被别人占着（旧 systemd 单元若还开着会撞端口），再拉起代理
+// 合并后无需再拉起 muse-proxy：代理分流已在本进程内处理。
 ensureMuseProxyKey()
-startMuse()
+if (proxyRuntime.ctl) {
+  clash.refreshGroup().catch(() => {})
+  setInterval(() => { clash.currentGroup(false).catch(() => {}) }, 15000).unref()
+}
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => {
-    museStopping = true
-    if (museChild) { try { museChild.kill('SIGTERM') } catch {} }
-    setTimeout(() => process.exit(0), 400)
-  })
+  process.on(sig, () => { setTimeout(() => process.exit(0), 200) })
 }
 
 server.listen(PORT, HOST, () => {
   const rt = runtimeInfo()
-  console.log(`[qwenwork2api] listening :${PORT} (deepseek flash only, api-only)`)
-  console.log(`[qwenwork2api] wasm   ${rt.ok ? 'OK ' + rt.sha256.slice(0, 16) + ' ' + rt.bytes + 'B' : 'MISSING ' + rt.error}`)
+  console.log(`[qwen-gateway] listening :${PORT} (merged proxy + gateway, upstream ${UPSTREAM_HOST})`)
+  console.log(`[qwen-gateway] wasm   ${rt.ok ? 'OK ' + rt.sha256.slice(0, 16) + ' ' + rt.bytes + 'B' : 'MISSING ' + rt.error}`)
 })
 
 // 启动时补齐设备画像与指纹盐值（老账号没有这两个字段）

@@ -1,30 +1,34 @@
-# QwenWork2API · qw-gateway
+# qw-gateway（合并版模型代理 + 千问网关）
 
-把**千问办公**（QwenWork）的办公积分变成标准 **OpenAI 兼容 API** 的本地反代，**只服务 DeepSeek Flash**。
-零第三方依赖，纯 Node，`node server.mjs` 即可运行；默认只监听 `127.0.0.1`。
+单进程 Node 服务，监听 `127.0.0.1:8788`，同时承担：
 
-> 3001 不再提供自带页面，只保留 `/v1/*` 与 `/admin/api/*`。管理界面只有 OpenChamber 的
-> `openchamber-muse-proxy` 插件面板（经本机回环读 3001）。
+- OpenCode / OpenChamber 的唯一模型入口（原 `muse-proxy`）：`/zen/go/v1/*` 分流与上游透传；
+- DeepSeek Flash 的千问账号池反代（`/v1/chat/completions`、`/v1/models`）；
+- OpenChamber 插件的管理 API（`/admin/api/*`）与兼容健康检查（`/health`、`/__health`）；
+- mihomo / Clash 节点控制（换线、测速、当前节点名）。
+
+不再有独立 Python `muse-proxy`、`3001` 端口和自带页面。
 
 ## 路由分工
 
-| 模型 | 去向 |
+| 模型 / 请求 | 去向 |
 |---|---|
-| `deepseek-v4.1-flash` / `deepseek-flash` | OpenCode → 8788 muse-proxy → **3001 qw-gateway** → 千问积分池（或在面板切到 Go 订阅直连 opencode.ai） |
-| `muse*` / `beam*` | 8788 muse-proxy → 出口代理 7897 → opencode.ai，不经过 3001 |
-| 其他模型（glm/kimi/qwen/minimax/step/subq…） | 8788 muse-proxy → 直连 opencode.ai，不经过 3001 |
+| `deepseek-v4.1-flash` / `deepseek-flash`（后端 `qwenwork`） | `POST /zen/go/v1/chat/completions` → 进程内千问账号池；其它协议返回 400（不做协议翻译） |
+| 同上（后端 `opencode`） | 客户端原生协议原样透传直连 `opencode.ai`，用 OpenCode Go 订阅 |
+| `muse*` / `beam*` | 经 `MUSE_PROXY_HTTP`（现 `192.168.34.201:7897`）CONNECT 隧道到 `opencode.ai`；403 RegionError 自动换节点重试一次 |
+| 其他模型（glm / kimi / qwen / minimax / step / subq 小模型…） | 直连 `opencode.ai`，不经过千问池、不走出口代理 |
+| `GET /zen/go/v1/models` 等非 chat 请求 | 直连 `opencode.ai` 透传；响应里隐藏 `qwen3.8-flash` |
 
-网关本身也会拒绝非 flash 模型（`/v1/chat/completions` 回 400），`/v1/models` 只列两个 flash 别名。
-`qwen3.8-flash` 已下线，muse-proxy 收到会直接回 400。
+DeepSeek Flash 的千问池只接受这两个公开别名；其它模型调 `/v1` 直接 400。
 
 ## 主要能力
 
-- **账号池**：多千问账号按剩余积分挑；401 自动续期，402/429/未发出的 5xx 换号重试，已向客户端写字节后绝不重试。
-- **大会话缓存失效拦截**：拿请求前缀指纹与同会话上一轮比，前缀一变（压缩后除外）就判定必然全冷，默认返回 409 `cache_stale` 并给出预计全价；`QW_CACHE_GUARD=warn` 只记日志，`off` 关闭。
-- **不自动打上游**：余额只在面板手动点刷新时查；Go 额度也只在点刷新时拉，缓存过期只回旧值。
-- **异常诊断**：请求真失败（402/403 或额度相关报错）时才查一次真实余额，同号每分钟最多一次。
-- **托管 muse-proxy**：网关拉起 `~/.local/bin/muse-proxy` 并看门狗重拉（15s），systemd 只保留 `qw-gateway.service` 一个单元；代理输出写 `~/.local/share/muse-proxy.log`。
-- **授权**：`POST /admin/api/login/start` 生成设备授权链接，面板每 3 秒轮询 `login/poll`，完成后自动入库。
+- **千问账号池**：按剩余积分挑号；401 自动续期，402/429/未发出的 5xx 换号重试，已写回客户端后不重试。
+- **大会话缓存失效拦截**：请求前缀指纹与同会话上一轮比对，前缀突变（压缩后除外）判定必然全冷，默认 409 `cache_stale`；`QW_CACHE_GUARD=warn` 只记日志，`off` 关闭。
+- **不自动打上游**：余额只在面板手动刷新时查；Go 额度展示已移除。
+- **出口节点控制**：读 Clash Verge 控制口拿当前策略组/节点；`换线` 刷新订阅 + 全节点测速并切最快；失败/403 时按候选优先级自动换节点。
+- **OpenChamber 面板**：状态区展示节点/按钮/千问账号/切换 opencode；独立管理面板只设置代理出口与控制口、千问 OAuth。数据由插件 host service 经回环访问本服务。
+- **无页面、无密码**：`/admin/api/*` 与 `/__*`、`/health` 仅本机回环可访问；`/v1/*` 只认 Bearer key。
 
 ## 快速开始
 
@@ -35,109 +39,111 @@ dpkg-deb -x qwenworkcn-linux-amd64.deb unpack
 cp unpack/opt/apps/QwenWorkCN/resources/qoder-auth-wasm/qoder_auth_wasm_bg.wasm ./
 rm -rf unpack qwenworkcn-linux-amd64.deb
 
-# 2) 起服务（环境变量见下表，或 systemd EnvironmentFile 加载 ~/.config/qw-gateway/env）
+# 2) env：~/.config/qw-gateway/env 设 HOST=127.0.0.1、PORT=8788；
+#    ~/.config/muse-proxy/env 设 MUSE_PROXY_HTTP / MUSE_PROXY_CTL
 node server.mjs
 ```
 
-客户端配置：
+客户端配置（OpenCode / OpenChamber 的 `opencode-go` provider）：
 
 ```
-Base URL : http://127.0.0.1:3001/v1
-API Key  : sk-qw-...   # data/state.json 的 keys 中启用项；muse-proxy 专用 key 自动生成/同步
-Model    : deepseek-v4.1-flash   # 上游 deepseek-flash（DeepSeek-V4.1-Flash）
+Base URL : http://127.0.0.1:8788/zen/go/v1
+API Key  : OpenCode 自己的 opencode-go 凭据（透传）
+Model    : deepseek-v4.1-flash
 ```
 
-添加账号：在 OpenChamber「网络代理 → 反代 → 管理 → 千问授权」点「授权登录」完成设备授权；
-或直接调 `POST /admin/api/login/start` → 打开返回的 `url` → 轮询 `GET /admin/api/login/poll?flowId=`。
+> ⚠️ 千问官方协议禁止未授权第三方自动化、绕过限流/计费；不要用真实/主力账号验证协议或风控。
 
-> ⚠️ **封号/锁定风险**：qwenwork 官方协议禁止未授权第三方自动化、绕过限流/计费；新注册免费号在首次
-> agent 调用后可能整包积分被 Blocked（开源实测 700→0，无 REST 解冻），社区也报告「账号看着正常、
-> 但官方客户端无限排队」。**不要用真实/主力账号验证协议或风控**；免费账号上游约 4 次/分钟限流。
-
-## 管理 API（OpenChamber 面板使用）
+## HTTP 接口
 
 | 接口 | 说明 |
 |---|---|
-| `GET /admin/api/state` | 账号列表（余额/状态）、主力、backend、冷却；`?refresh=1` 才触发余额刷新 |
-| `GET /admin/api/go` | OpenCode Go 额度（缓存）；`?force=1` 才真打上游 |
-| `GET /admin/api/proxy` | muse-proxy 节点/出口/控制口 |
-| `POST /admin/api/proxy/action` | `{op:"speedtest"}` 测速换最快节点 / `{op:"restart"}` 重启代理 |
-| `POST /admin/api/account/refresh` | `{id}` 查单个账号余额（打上游） |
-| `POST /admin/api/account/primary` | `{id}` 设手动主力（空对象恢复自动顺序，并切回 qwenwork） |
-| `POST /admin/api/account/delete` | `{id}` 删除账号 |
-| `POST /admin/api/quota/refresh-all` | 并发刷新全部账号余额（打上游） |
-| `POST /admin/api/account/pick-richest` | `{fresh:true}` 刷余额后切到折合人民币剩余最多的千问账号 |
-| `POST /admin/api/backend/switch` | `{backend:"qwenwork"\|"opencode"}` flash 走千问池或 Go 订阅直连 |
-| `POST /admin/api/login/start` / `GET /admin/api/login/poll` | 千问 OAuth 设备授权流程 |
-| `POST /admin/api/secrets/set` | `{k,v}` 只允许 `MUSE_PROXY_HTTP` / `MUSE_PROXY_CTL`，写 env 并重启代理 |
+| `POST /zen/go/v1/chat/completions` | 主入口：按模型走进程内千问池 / 出口代理 / 直连 |
+| `POST /zen/go/v1/responses`、`/messages` | 非 flash 或 flash+opencode 原样透传；flash+qwenwork 返回 400 |
+| `GET /zen/go/v1/models` | 直连 opencode.ai，过滤已下线模型 |
+| `GET /v1/models`、`POST /v1/chat/completions` | 直连本服务的 OpenAI 兼容入口（只做 flash 千问线或后端 opencode） |
+| `GET /health` | `{ok, wasm, accounts, models, backend}` |
+| `GET /__health` | 兼容原 muse-proxy 的健康检查（节点、出口口、last_error 等） |
+| `POST /__switch` `{node?}` | 切换指定节点 / 按优先级切下一个 |
+| `POST /__clash-refresh` | 订阅刷新 + 全节点测速 + 切最快（状态区「换线」） |
+| `POST /__clash-delay` `{node?}` | 单节点测速 |
+| `GET /admin/api/state` | 账号列表、主力、backend、冷却；`?refresh=1` 触余额刷新 |
+| `GET /admin/api/proxy` | 节点 / 代理出口 / 控制口 |
+| `POST /admin/api/proxy/action` | `{op:"speedtest"\|"restart"}` 换线测速 / 重新加载代理配置 |
+| `POST /admin/api/account/refresh\|primary\|delete` | 单号刷新余额 / 切主力 / 删号 |
+| `POST /admin/api/quota/refresh-all` | 刷新全部账号余额 |
+| `POST /admin/api/backend/switch` | `{backend:"qwenwork"\|"opencode"}` 切 flash 线路 |
+| `POST /admin/api/login/start`、`GET /admin/api/login/poll` | 千问 OAuth 设备授权 |
+| `POST /admin/api/secrets/set` | `{k,v}` 只允许 `MUSE_PROXY_HTTP` / `MUSE_PROXY_CTL`，写 env 并立即重新加载 |
 | `POST /admin/api/gateway/restart` | systemd 下延迟 1 秒重启自己 |
-| `GET /health` | `{ok, wasm, accounts, models}` |
 
-`/admin/api/*` 与 `/health` 仅本机回环可访问（无密码）；写操作带 Origin 且不是本站时返回 403（CSRF 防护）。`/v1/*` 只认各自的 Bearer key。
+写管理接口带跨站 Origin 一律 403（CSRF 防护）。
 
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HOST` | `0.0.0.0` | 监听地址；本机部署建议 `127.0.0.1` |
-| `PORT` | `4021` | 监听端口（本机部署用 `3001`） |
-| `QW_MAX_RETRIES` | `2` | 首次之外的额外尝试次数 |
-| `QW_HEADER_TIMEOUT_MS` | `45000` | 首字节超时（会真正中断底层请求） |
-| `QW_STREAM_IDLE_MS` | `60000` | 流式空闲超时 |
-| `QW_MODEL_COOLDOWN_MS` | `60000` | 上游 429 时「该账号 × 该模型」的冷却时长 |
-| `QW_QUOTA_RESERVE` | `5.05` | 预扣线：剩余低于此值的账号不派单（`quota_low`） |
+| `HOST` | `127.0.0.1` | 监听地址（仅回环） |
+| `PORT` | `8788` | 监听端口 |
+| `MUSE_PROXY_HTTP` | 从 `~/.config/muse-proxy/env` 读 | muse/beam 的 HTTP 代理 `host:port` |
+| `MUSE_PROXY_CTL` | 同上 | mihomo/Clash 控制口 `host:port` |
+| `MUSE_PROXY_NODES` | 美国01/伦敦01/新加坡专线01/日本高速01 | 自动换节点优先顺序 |
+| `MUSE_PROXY_BLOCK_NODES` | 香港/台湾关键词 | muse 禁用节点关键词 |
+| `MUSE_PROXY_MODEL_PREFIXES` | `muse,beam` | 走出口代理的模型前缀 |
+| `MUSE_PROXY_AUTOSWITCH` | 开 | 连接失败/403 RegionError 自动换节点 |
+| `MUSE_PROXY_CONNECT_TIMEOUT` | `8` | 上游/代理建连超时（秒） |
+| `MUSE_PROXY_FIRST_TIMEOUT` | `60` | 上游首字节超时（秒） |
+| `MUSE_PROXY_IDLE_TIMEOUT` | `180` | 流空闲超时（秒） |
+| `QW_MAX_RETRIES` | `2` | 千问池额外重试次数 |
+| `QW_HEADER_TIMEOUT_MS` | `45000` | 千问首字节超时 |
+| `QW_STREAM_IDLE_MS` | `60000` | 千问流空闲超时 |
+| `QW_MODEL_COOLDOWN_MS` | `60000` | 429 冷却（账号 × 模型） |
+| `QW_QUOTA_RESERVE` | `5.05` | 预扣线，低于此值不派单 |
 | `QW_CACHE_GUARD` | `block` | 缓存失效动作：`block` / `warn` / `off` |
-| `QW_CACHE_GUARD_MIN_TOKENS` | `120000` | 缓存拦截门槛（粗估 token） |
-| `QW_CACHE_GUARD_WINDOW_MS` | `7200000` | 同一会话连续上下文窗口（默认 2 小时） |
-| `QW_OPENCODE_TIMEOUT_MS` | `300000` | opencode 线路总超时 |
-| `QW_GO_QUOTA_MS` | `300000` | OpenCode Go 额度缓存时长 |
-| `QW_BALANCE_REFRESH_MS` | `0`（关闭） | 后台定时修正余额间隔；默认关闭避免风控 |
-| `QW_DIAG_COOLDOWN_MS` | `60000` | 异常诊断冷却 |
-| `MUSE_PROXY_BASE` | `http://127.0.0.1:8788` | muse-proxy 地址 |
-| `MUSE_PROXY_BIN` | `~/.local/bin/muse-proxy` | 被托管的代理脚本 |
-| `MUSE_PROXY_ENV_FILE` | `~/.config/muse-proxy/env` | 代理环境变量文件 |
-| `MUSE_PROXY_LOG` | `~/.local/share/muse-proxy.log` | 代理输出日志 |
-| `OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | 读 opencode-go 凭据（credential 表，auth.json 回退） |
+| `QW_CACHE_GUARD_MIN_TOKENS` | `120000` | 缓存拦截门槛 |
+| `QW_CACHE_GUARD_WINDOW_MS` | `7200000` | 同会话判定窗口 |
+| `QW_BALANCE_REFRESH_MS` | `0`（关闭） | 后台定时修正余额 |
+| `QW_DIAG_COOLDOWN_MS` | `60000` | 失败诊断冷却 |
+| `OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | 读 opencode-go 凭据 |
 | `QWENWORK_WASM_PATH` | 同目录 | 签名组件路径 |
-| `QWENWORK_CLIENT_VERSION` | `2.1.0` | 伪装用的客户端版本 |
+| `QWENWORK_CLIENT_VERSION` | `2.1.0` | 客户端版本伪装 |
 
-## 请求取消与重试
-
-- **客户端断开就中断上游**：OpenCode 按 Esc/切会话时取消上游请求，避免继续生成扣积分。
-- **发出去之后不换号重试**：首字节超时、流中断、总超时都不重发；只有 401/402/429 与尚未发出的 5xx 才重试。
-- **同一账号的刷新合流**：并发 401、手动刷新、反代选号只跑一份 `refreshAccount`，避免一次性 refresh token 被并发消费。
-- **设备头一致**：`X-QwenWork-Platform/Arch` 跟随该账号自己的设备画像，与 `Cosy-MachineOS` 一致。
+`~/.config/muse-proxy/env` 里的 `MUSE_PROXY_HTTP` / `MUSE_PROXY_CTL` 可在 OpenChamber 管理面板里改，写盘后本进程立即重新加载，无需重启。
 
 ## 文件边界
 
 ```
-server.mjs               HTTP / 账号池 / 重试 / 管理 API（无页面）
-lib/                     协议层（账号、签名、聊天转发、指纹、余额、缓存拦截、定价）
-data/state.json          账号与令牌（首次运行自动生成，勿提交）
-data/logs.jsonl          调用流水
-qoder_auth_wasm_bg.wasm  签名组件（从官方包提取，勿提交）
+server.mjs                 HTTP 入口 / 账号池 / 路由 / 管理 API / 本地运维端点
+lib/constants.mjs          模型元数据
+lib/account.mjs            千问账号/OAuth/续期/额度
+lib/chat.mjs               千问协议（签名/聊天）
+lib/wasm.mjs               签名组件加载
+lib/cooldown.mjs           选号与冷却
+lib/cache-guard.mjs        大会话缓存失效拦截
+lib/pricing.mjs            价格计算（缓存拦截估算）
+lib/clash.mjs              出口节点控制（mihomo/Clash）
+lib/proxy-upstream.mjs     上游直连 / CONNECT 隧道转发
+lib/proxy-errors.mjs       上游错误翻译
+data/state.json            账号与令牌（0600，勿提交）
+data/logs.jsonl            调用流水
+qoder_auth_wasm_bg.wasm    签名组件（从官方包提取，勿提交）
 ```
 
 ## 安全
 
-- `data/state.json` 权限 **0600**（含千问 access/refresh token 与网关 key 明文）。
-- 本机部署 `HOST=127.0.0.1`，局域网不可直连 3001；OpenChamber 面板的 service 也走本机回环。
-- 写管理 API 带跨站 Origin 一律 403；`/v1/*` 需 Bearer key；管理 API 只在本机回环可用。
-- `logs.jsonl` >8MB 自动清空；会话/诊断类内存表每 10 分钟清 6 小时未活动的条目。
+- `data/state.json` 权限 **0600**；管理接口与运维端点只允许本机回环（无密码）；`/v1/*` 需 Bearer key。
+- 写管理接口带跨站 Origin 一律 403。
+- 客户端断开时立即中止上游/客户端请求，避免继续生成扣积分。
+- `logs.jsonl` >8MB 自动清空；会话/诊断类内存表每 10 分钟清 6 小时未活动条目。
 
 ## 部署注意
 
-1. **wasm 签名文件不在仓库**：必须从官方千问办公安装包提取 `qoder_auth_wasm_bg.wasm`，落到项目根或用 `QWENWORK_WASM_PATH` 指定。缺它 3001 能起但所有千问请求 503。
-2. 需要 Node ≥18 与 Python 3（托管 muse-proxy 时）。
-3. 两个 env：`~/.config/qw-gateway/env`（HOST/PORT）、`~/.config/muse-proxy/env`（出口/控制口）。
-4. 出口代理是局域网地址（现 `192.168.34.201:7897`），换环境必改；**只有 muse/beam** 需要出口，DeepSeek 线路直连。
-5. `muse-proxy.service` 保持 disabled，由网关托管，避免抢 8788。
+1. `qoder_auth_wasm_bg.wasm` 不在仓库，必须从官方安装包提取，落到项目根或 `QWENWORK_WASM_PATH`。
+2. 需要 Node ≥18；已不需要 Python（旧的 `~/.local/bin/muse-proxy`、`muse-proxy.service` 可停用/删除）。
+3. `~/.config/qw-gateway/env`：`HOST=127.0.0.1`、`PORT=8788`；`~/.config/muse-proxy/env`：出口/控制口。
+4. systemd 只保留 `qw-gateway.service`；OpenChamber 插件 service 也从 `~/.config/qw-gateway/env` 读端口。
 
 ## License
 
-MIT。
-
-协议层来自 [tianyn1990/qwenwork-magpie](https://github.com/tianyn1990/qwenwork-magpie)（MIT），
-基于 [jianhx189/qwenwork2api](https://github.com/jianhx189/qwenwork2api)（MIT）的改造版。
-
-本项目只做账号自助接入，请遵守上游服务条款；签名组件不入库，需从官方安装包自行提取。
+MIT。协议层来自 [tianyn1990/qwenwork-magpie](https://github.com/tianyn1990/qwenwork-magpie)（MIT），
+基于 [jianhx189/qwenwork2api](https://github.com/jianhx189/qwenwork2api)（MIT）改造。
