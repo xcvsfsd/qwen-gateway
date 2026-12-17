@@ -55,20 +55,18 @@ test('成本：汇率按倍数直接作用在人民币上', () => {
   assert.equal(Number((b.cny / a.cny).toFixed(6)), Number(DEFAULT_FX.toFixed(6)))
 })
 
-test('会话累计：QW 模型按人民币价、直连模型按美元价×汇率，两条账各算各的', () => {
+test('会话累计：统一按标准价（USD × 汇率）计价，跨后端可横向比较', () => {
   const byModel = {
     'deepseek-v4.1-flash': { miss: 1000000, hit: 10000000, out: 50000, write: 0 },
     'qwen3.8-flash': { miss: 1000000, hit: 10000000, out: 100000, write: 0 },
   }
   const r = sessionCost(byModel, 1)
-  // 直连 deepseek（美元价）: 1M×0.15 + 10M×0.003 + 50K×0.6 = 0.15+0.03+0.03 = 0.21 → ×1 = 0.21
-  // QW qwen3.8-flash（人民币价，不用汇率）: 1M×0.8 + 10M×0.1 + 100K×2.7 = 0.8+1+0.27 = 2.07
-  assert.equal(Number(r.cny.toFixed(8)), Number((0.21 + 2.07).toFixed(8)))
+  // 两条都按标准价（汇率 1）：
+  //   deepseek 1M×0.15 + 10M×0.003 + 50K×0.6 = 0.21
+  //   qwen3.8 1M×0.15 + 10M×0.016 + 100K×0.47 = 0.357
+  assert.equal(Number(r.cny.toFixed(8)), Number((0.21 + 0.357).toFixed(8)))
   assert.equal(r.priced, 2)
   assert.equal(r.unpriced, 0)
-  // QW 那个应该带 qw 标记，价格来源不同便于排查
-  assert.equal(r.parts.find(p => p.model === 'qwen3.8-flash').qw, true)
-  assert.equal(r.parts.find(p => p.model === 'deepseek-v4.1-flash').qw, undefined)
 })
 
 test('积分换算：按套餐把积分折成人民币，认不出的套餐用默认价', () => {
